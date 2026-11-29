@@ -64,6 +64,25 @@ def load_config(path=None):
             raise ValueError('bin_model already contains the in-room correction: set bearing_gain_correction=1, boresight_deg=0')
     if cfg.get('range_noise_floor_rel', 0.) < 0:
         raise ValueError('range_noise_floor_rel must be non-negative')
+    if not 0 <= cfg.get('range_noise_floor_power', 0.) <= 3 or cfg.get('range_noise_floor_ref_m', 1.) <= 0:
+        raise ValueError('range_noise_floor_power must be in [0, 3] and range_noise_floor_ref_m positive')
+    if cfg.get('diffuse_amplitude', 0.) < 0 or not 0 < cfg.get('diffuse_min_direct_fraction', .1) < 1:
+        raise ValueError('diffuse_amplitude must be >= 0 and diffuse_min_direct_fraction in (0, 1)')
+    if not .3 <= cfg.get('odometry_scale', 1.) <= 1.5 or cfg.get('odometry_noise_rel', .15) < 0:
+        raise ValueError('odometry_scale must be in [0.3, 1.5] (floor travel per commanded metre), odometry_noise_rel >= 0')
+    if cfg.get('stationary_hold_s', 4.) <= cfg['timeout']:
+        raise ValueError('stationary_hold_s must exceed the measurement timeout')
+    term = cfg.get('terminal_confirm')
+    if term is not None:
+        try:
+            ok = (0 < term['accept_band_m'] < term['pause_band_m'] < cfg['desired_range']-cfg['clearance']
+                  and int(term['pairs']) >= 1 and int(term['max_cycles']) >= 1 and term.get('settle_s', .3) >= 0
+                  and cfg['min_speed'] <= term['creep_speed'] <= cfg['max_speed'])
+        except (KeyError, TypeError):
+            ok = False
+        if not ok:
+            raise ValueError('terminal_confirm needs 0 < accept_band_m < pause_band_m < desired_range - clearance, '
+                             'pairs >= 1, max_cycles >= 1, settle_s >= 0 and min_speed <= creep_speed <= max_speed')
     if not 0 < cfg.get('noise_to_amplitude_sd', 1.) <= 1:
         raise ValueError('noise_to_amplitude_sd must be in (0, 1]: it scales the firmware in-band N to an amplitude sd')
     if cfg.get('sim_reported_noise', 1.) <= 0:

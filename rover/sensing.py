@@ -268,13 +268,26 @@ def estimate(pair, cfg):
     if abs(error) > np.deg2rad(cfg['bearing_domain_deg']):
         return None, 'outside_angular_calibration'
     n = cfg['range_exponent']
-    log_rho = (np.log(cfg['amplitude_constant']) - np.log(amps).mean() -
-               (error*error+delta*delta)/(2*sigma*sigma))/n
+    beam = (error*error+delta*delta)/(2*sigma*sigma)
+    diffuse = cfg.get('diffuse_amplitude', 0.)
+    if diffuse > 0:
+        # Direct + diffuse field: A^2 = (K rho^-n beam)^2 + R^2. The diffuse part R is the same on
+        # both horn sides, so it is removed from the geometric-mean power before the inversion.
+        # n_eff = direct/total power is the local decay exponent; amplitude errors scale by 1/n_eff.
+        total = float(np.prod(amps))
+        direct = total-diffuse*diffuse
+        if direct <= cfg.get('diffuse_min_direct_fraction', .1)*total:
+            return None, 'diffuse_dominated'
+        n_eff = direct/total
+        log_rho = (np.log(cfg['amplitude_constant'])-.5*np.log(direct)-beam)/n
+    else:
+        n_eff = 1.
+        log_rho = (np.log(cfg['amplitude_constant'])-np.log(amps).mean()-beam)/n
     rho = float(np.exp(np.clip(log_rho, -30, 30)))
     if not cfg['range_domain'][0] <= rho <= cfg['range_domain'][1]:
         return None, 'outside_range_calibration'
     g = error*h/(sigma*sigma)  # = error/(2*delta) when kappa = 1
-    J = np.array([[rho/n*(-.5-g), rho/n*(-.5+g)], [-h, h]])
+    J = np.array([[rho/n*(-.5/n_eff-g), rho/n*(-.5/n_eff+g)], [-h, h]])
     # noise = firmware in-band N (rms amplitude of one noise bin). For a band-combined amplitude over M
     # tones the scatter it causes is sd(A) ~ N/sqrt(2M); 28 Nov motor runs: N 1.2 -> 7.9 at PWM 45 while
     # sd(A) stays 1.2-1.5 counts. noise_to_amplitude_sd = 1/sqrt(2M) encodes that (default 1 = raw N).
@@ -283,14 +296,28 @@ def estimate(pair, cfg):
     R = (J*log_variance) @ J.T
     # Bounded within-pair change is uncertainty, not a claim of simultaneity.
     # Optional relative range floor (measured: 0.20*rho in horn_model_parameters.txt).
-    range_floor2 = cfg['range_noise_floor']**2 + (cfg.get('range_noise_floor_rel', 0.)*rho)**2
+    range_floor2 = cfg['range_noise_floor']**2 + (range_floor_rel(rho, cfg)*rho)**2
     R += np.diag([range_floor2 + (cfg['pair_range_rate_bound']*pair.gap/2)**2,
                   np.deg2rad(cfg['bearing_noise_floor_deg'])**2 +
                   (cfg['pair_bearing_rate_bound']*pair.gap/2)**2])
     return Measurement(pair.seq, pair.time, np.array([rho, beta]), R), 'accepted'
 
 
+def range_floor_rel(rho, cfg):
+    """Relative range-error floor from the room field at range rho.
+
+    range_noise_floor_rel holds at range_noise_floor_ref_m and scales as (rho/ref)^range_noise_floor_power.
+    Physics: the reflected-to-direct ratio, and with it the amplitude fluctuation, grows about linearly
+    with rho, while the local decay exponent falls toward the diffuse floor, so power >= 1 is expected.
+    Power 0 (default) is the constant relative floor used for Tier 1."""
+    rel = cfg.get('range_noise_floor_rel', 0.)
+    power = cfg.get('range_noise_floor_power', 0.)
+    return rel*(rho/cfg.get('range_noise_floor_ref_m', 1.))**power if power else rel
+
+
 def amplitude(rho, beta, phi, cfg):
     error = phi + np.deg2rad(cfg['boresight_deg']) - beta
-    return cfg['amplitude_constant']/rho**cfg['range_exponent'] * \
+    direct = cfg['amplitude_constant']/rho**cfg['range_exponent'] * \
         np.exp(-error*error/(2*np.deg2rad(cfg['sigma_deg'])**2))
+    diffuse = cfg.get('diffuse_amplitude', 0.)
+    return np.sqrt(direct*direct+diffuse*diffuse) if diffuse > 0 else direct

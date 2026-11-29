@@ -27,6 +27,19 @@ class Tracker:
         self.scan_start = 0.
         self.accepted = 0
         self.rejected = 0
+        self.gate_rejects = 0
+        # Terminal phase of an approach with terminal_confirm: 'approach' -> 'pause' -> latch, or 'creep'.
+        self.terminal = 'approach'
+        self.pause_start = None
+        self.pause_pairs = 0
+        self.pause_cycles = 0
+
+    def _odometry(self):
+        """Dead-reckoned (speed, yaw rate) for the observer. odometry_scale is the measured floor travel per
+        commanded metre (Tier 1: the rover covered about 25 % less than commanded); the actuator model
+        still predicts the commanded speed, so the scale applies to the observer only."""
+        v = self.cfg.get('odometry_scale', 1.)*self.speed_est
+        return v, v/self.cfg['wheelbase']*np.tan(self.steer_est)
 
     def advance(self, now):
         if self.last_control_time is None:
@@ -39,8 +52,7 @@ class Tracker:
             # An actuator model is a prediction, not measured odometry.
             self.speed_est += (1-np.exp(-dt/self.cfg['tau_speed']))*(self.speed_command-self.speed_est)
             self.steer_est += (1-np.exp(-dt/self.cfg['tau_steer']))*(self.steer_command-self.steer_est)
-            yaw = self.speed_est/self.cfg['wheelbase']*np.tan(self.steer_est)
-            self.observer.predict(now, self.speed_est, yaw)
+            self.observer.predict(now, *self._odometry())
         self.last_control_time = now
 
     def ingest(self, pair, now):
@@ -56,18 +68,38 @@ class Tracker:
             return False, reason if measurement is None else 'stale_measurement'
         was_initialized = self.observer.initialized
         ok, reason = self.observer.correct(measurement)
+        if not ok and reason == 'innovation_gate' and self.observer.stationary:
+            # A kept stationary belief can be wrong; repeated gate rejections restart it from fresh pairs.
+            self.gate_rejects += 1
+            if self.gate_rejects >= self.cfg.get('gate_reset_count', 4):
+                self.observer = Observer(self.cfg); self.gate_rejects = 0
+                was_initialized = False
+                ok, reason = self.observer.correct(measurement)
         if ok:
+            self.gate_rejects = 0
             if not was_initialized:
-                self.observer.predict(now, self.speed_est, 0.)
+                self.observer.predict(now, self._odometry()[0], 0.)
             self.last_accepted = pair.time
             self.horn_center = float(np.rad2deg(measurement.y[1]))
             self.consecutive = min(self.cfg['acquire_pairs'], self.consecutive + 1)
             self.accepted += 1
+            term = self.cfg.get('terminal_confirm')
+            if term and self.terminal == 'pause' and pair.time >= self.pause_start+term.get('settle_s', .3):
+                self.pause_pairs += 1
         else:
             self.rejected += 1
         return ok, reason
 
     def command(self, now):
+        speed, steering = self._control(now)
+        if self.cfg.get('fixed_follower'):
+            # Progress-report experiment 2: the follower stays put and only the horn tracks,
+            # so the observer must propagate zero follower motion.
+            self.speed_command = self.steer_command = 0.
+            return 0., 0.
+        return speed, steering
+
+    def _control(self, now):
         self.advance(now)
         cfg = self.cfg
         if self.stop_latched:
@@ -75,8 +107,11 @@ class Tracker:
         if not self.observer.initialized:
             return self._stop('ACQUIRE', 'waiting_for_measurements')
         if now-self.last_accepted > cfg['timeout']:
-            # Clear stale target belief; reacquisition requires fresh consecutive pairs.
-            self.observer = Observer(cfg)
+            # Clear stale target belief; reacquisition requires fresh consecutive pairs. A stationary
+            # beacon's position stays valid (own motion is dead-reckoned) unless the silence outlasts
+            # stationary_hold_s, which suggests the kept belief points the horn the wrong way.
+            if not self.observer.stationary or now-self.last_accepted > cfg.get('stationary_hold_s', 4.):
+                self.observer = Observer(cfg)
             self.consecutive = 0
             self.scan_start = now
             return self._stop('HOLD', 'measurement_timeout')
@@ -92,10 +127,19 @@ class Tracker:
         # This bound assumes the calibrated range error model; acoustic fading can violate it.
         delay = cfg['timeout'] + cfg['tau_speed']
         available = rho-3*sigma_r-cfg['clearance']-cfg['stop_margin']
+        approach = cfg.get('mission','follow') == 'approach'
+        term = cfg.get('terminal_confirm') if approach else None
         if available <= 0:
             if rho <= cfg['clearance']+cfg['stop_margin']+.1:
                 self.stop_latched = True
                 return self._stop('STOP', 'near_target_latched')
+            # Near the stand-off a blocked governor means "stop and confirm", which the terminal phase
+            # does anyway: a pause is a stop, and its decision is bounded by max_cycles.
+            if term and (self.terminal != 'approach' or rho <= cfg['desired_range']+term['pause_band_m']):
+                if self.terminal != 'pause':
+                    self.terminal, self.pause_start, self.pause_pairs = 'pause', now, 0
+                held = self._terminal(now, rho)
+                return held if held is not None else self._hold_still('confirming_standoff')
             # A widened uncertainty interval is not evidence of physical proximity.
             # Stop, but allow fresh observations to recover before permanently latching.
             return self._stop('HOLD', 'clearance_uncertain')
@@ -103,19 +147,23 @@ class Tracker:
         safe_speed = max(0., -decel*delay+np.sqrt((decel*delay)**2+2*decel*available))
         x = self.observer.state
         target_speed = np.hypot(x[2], x[3])
-        approach = cfg.get('mission','follow') == 'approach'
         # With approach_design, the bearing-only label is a real baseline (constant speed, fixed bearing gain,
         # range used only for the stop); without it all labels share the legacy fixed-gain approach law.
         baseline = approach and cfg['controller'] == 'bearing_only' and cfg.get('approach_design') is not None
         k_rho = k_beta = None
         if approach and not baseline:
             k_rho, k_beta = approach_gains(cfg, rho, self.speed_est, cfg['controller'])
-        terminal_braking = self.speed_est**2/(2*cfg['braking_deceleration'])+self.speed_est*cfg['dt']+.02
-        terminal_band = terminal_braking if k_rho is None else max(terminal_braking,cfg['min_speed']/k_rho+.02)
-        if approach and rho <= cfg['desired_range']+terminal_band:
-            self.stop_latched = True
-            self.stop_reason = 'stationary_target_standoff'
-            return self._stop('STOP', self.stop_reason)
+        if term:
+            held = self._terminal(now, rho)
+            if held is not None:
+                return held
+        else:
+            terminal_braking = self.speed_est**2/(2*cfg['braking_deceleration'])+self.speed_est*cfg['dt']+.02
+            terminal_band = terminal_braking if k_rho is None else max(terminal_braking,cfg['min_speed']/k_rho+.02)
+            if approach and rho <= cfg['desired_range']+terminal_band:
+                self.stop_latched = True
+                self.stop_reason = 'stationary_target_standoff'
+                return self._stop('STOP', self.stop_reason)
         eps = float(np.arctan2(x[3], x[2])) if target_speed > .05 else 0.
         # The heading gain is used only in its local design region.
         eps = float(np.clip(eps, -np.deg2rad(45), np.deg2rad(45)))
@@ -128,9 +176,15 @@ class Tracker:
         elif approach:
             desired_speed = k_rho*error
             u[1] = k_beta*beta
-        speed = float(np.clip(desired_speed, 0, min(cfg['max_speed'], safe_speed)))
+        creep = bool(term) and self.terminal == 'creep'
+        if creep:
+            desired_speed = term['creep_speed']
+        limit = min(cfg['max_speed'], safe_speed)
+        speed = float(np.clip(desired_speed, 0, limit))
         # Large bearing => reduce forward speed while retaining feasible curvature.
         speed *= max(.25, np.cos(beta)**2)
+        if creep and limit >= cfg['min_speed']:
+            speed = max(speed, cfg['min_speed'])   # the cos^2 cut must not stall the creep in the deadband
         if 0 < speed < cfg['min_speed']:
             speed = 0.
         max_yaw = speed/cfg['wheelbase']*np.tan(np.deg2rad(cfg['max_steer_deg']))
@@ -150,6 +204,39 @@ class Tracker:
     def _stop(self, mode, reason):
         self.mode, self.reason = mode, reason
         self.speed_command = self.steer_command = self.integral = 0.
+        return 0., 0.
+
+    def _terminal(self, now, rho):
+        """Pause, confirm, creep (terminal_confirm): the stand-off is never latched on readings taken
+        while driving.
+
+        Within pause_band_m of d* the rover stops and waits for `pairs` fresh pairs captured at rest
+        (settle_s after the stop, so without motor noise). With the stationary-target observer they are
+        averaged with the whole approach. Then it latches if rho_hat <= d* + accept_band_m, creeps at
+        creep_speed if rho_hat is still within the pause band, or resumes the approach law beyond it.
+        A creep pauses again at d* + accept_band_m. max_cycles bounds the loop; overshoot cannot be undone
+        (no reverse), so a reading below d* also latches after its confirmation."""
+        term = self.cfg['terminal_confirm']; d = self.cfg['desired_range']
+        if self.terminal == 'pause':
+            # pause_timeout_s: rejected pairs at rest must not hold the rover forever; decide on what is there.
+            if self.pause_pairs < term['pairs'] and now-self.pause_start < term.get('pause_timeout_s', 6.):
+                return self._hold_still('confirming_standoff')
+            self.pause_cycles += 1
+            if rho <= d+term['accept_band_m'] or self.pause_cycles >= term['max_cycles']:
+                self.stop_latched = True
+                self.stop_reason = 'stationary_target_standoff'
+                return self._stop('STOP', self.stop_reason)
+            self.terminal = 'creep' if rho <= d+term['pause_band_m'] else 'approach'
+            return None
+        if rho <= d+(term['accept_band_m'] if self.terminal == 'creep' else term['pause_band_m']):
+            self.terminal, self.pause_start, self.pause_pairs = 'pause', now, 0
+            return self._hold_still('confirming_standoff')
+        return None
+
+    def _hold_still(self, reason):
+        # Stopped but still tracking: the horn keeps following the estimate and pairs keep correcting it.
+        self.mode, self.reason = 'TRACK', reason
+        self.speed_command = self.steer_command = 0.
         return 0., 0.
 
     def horn_command(self, now):

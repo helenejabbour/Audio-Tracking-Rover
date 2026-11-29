@@ -9,7 +9,7 @@ from .config import create_run,load_config,write_json
 from .controller import Tracker
 from .hardware import MotorProcess
 from .link import open_link
-from .sensing import DeviceClock,parse_v2,parse_bins,apply_bins,apply_bin_model,tone_frequencies,legacy_row
+from .sensing import DeviceClock,parse_v2,parse_bins,apply_bins,apply_bin_model,tone_frequencies,legacy_row,range_floor_rel
 from .model import polar_output
 import numpy as np
 
@@ -73,7 +73,8 @@ def run_serial(cfg,port,duration,out,drive=False,baud=115200):
                 raw.write(json.dumps({'received_monotonic':received,'line':text,'handshake':True})+'\n')
                 check_firmware_tones(text,model)
             writer=csv.writer(commands);writer.writerow(['elapsed_s','monotonic_s','mode','reason','speed_mps','steering_rad','accepted','rejected',
-                'estimated_range_m','estimated_bearing_rad','range_std_m','bearing_std_rad','measurement_age_s','estimated_speed_mps','estimated_steering_rad','horn_center_deg'])
+                'estimated_range_m','estimated_bearing_rad','range_std_m','bearing_std_rad','measurement_age_s','estimated_speed_mps','estimated_steering_rad','horn_center_deg',
+                'target_speed_mps','relative_heading_rad'])
             decision_writer=csv.writer(decisions);decision_writer.writerow(['seq','received_monotonic','capture_monotonic','age_s','accepted','reason'])
             while not stop and time.monotonic()-start<duration:
                 now=time.monotonic()
@@ -116,10 +117,12 @@ def run_serial(cfg,port,duration,out,drive=False,baud=115200):
                 if tracker.observer.initialized:
                     y,R,_=polar_output(tracker.observer.state,tracker.observer.covariance)
                     estimate_fields=[*y,*np.sqrt(np.maximum(0,np.diag(R)))]
-                else:estimate_fields=['','','','']
+                    # Target velocity in the follower frame: speed and relative heading epsilon.
+                    vx,vy=tracker.observer.state[2:4];target_fields=[float(np.hypot(vx,vy)),float(np.arctan2(vy,vx))]
+                else:estimate_fields=['','','',''];target_fields=['','']
                 age=now-tracker.last_accepted if np.isfinite(tracker.last_accepted) else ''
                 writer.writerow([now-start,now,tracker.mode,tracker.reason,speed,steering,tracker.accepted,tracker.rejected,
-                                 *estimate_fields,age,tracker.speed_est,tracker.steer_est,horn])
+                                 *estimate_fields,age,tracker.speed_est,tracker.steer_est,horn,*target_fields])
                 commands.flush();raw.flush();decisions.flush()
     finally:
         try:
@@ -127,7 +130,8 @@ def run_serial(cfg,port,duration,out,drive=False,baud=115200):
         finally:
             if ser is not None:ser.close()
             write_json(out/'summary.json',{'packets':count,'bad_crc_or_format':invalid,'accepted':tracker.accepted,
-                                        'rejected':tracker.rejected,'hardware_driven':drive})
+                                        'rejected':tracker.rejected,'hardware_driven':drive,
+                                        'fixed_follower':bool(cfg.get('fixed_follower',False))})
 
 
 def main():
@@ -139,11 +143,15 @@ def main():
     p.add_argument('--controller',choices=['lqi','place','bearing_only'],
                    help='override the config controller (approach with approach_design: lqi = scheduled LQR, '
                         'place = scheduled pole placement, bearing_only = constant-speed baseline)')
+    p.add_argument('--fixed',action='store_true',
+                   help='follower fixed, horn only (progress-report experiment 2): commands are zeroed, never drives')
     a=p.parse_args();cfg=load_config(a.config)
+    if a.fixed and a.drive:p.error('--fixed never drives')
+    if a.fixed:cfg['fixed_follower']=True
     if a.mission:cfg['mission']=a.mission
     if a.controller:cfg['controller']=a.controller
     if a.desired_range is not None:
-        lo=cfg['clearance']+cfg['stop_margin']+3*cfg.get('range_noise_floor_rel',0.)*a.desired_range
+        lo=cfg['clearance']+cfg['stop_margin']+3*range_floor_rel(a.desired_range,cfg)*a.desired_range
         if not (lo < a.desired_range < cfg['range_domain'][1]):
             p.error(f"--desired-range must exceed clearance + stop margin + 3 sigma_rho ({lo:.2f} m) and stay inside the calibrated range")
         cfg['desired_range']=a.desired_range

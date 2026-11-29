@@ -93,15 +93,15 @@ def _margins(w, mag, phase):
     return float(pm), float(w[i]), float(np.radians(pm)/w[i]), gm
 
 
-def approach_envelope(cfg, k_rho, n=60):
+def approach_envelope(cfg, k_rho, n=60, standoff=APPROACH_STANDOFF_M):
     """(rho, a) along the fastest possible Tier 1 approach: v = min(v_max, k_rho (rho - d*)), a = v/rho,
     from the stand-off to the start (+0.1 m). Full speed at rho_min never occurs: the speed law has
     already brought v to ~0 there (at a = v_max/rho_min no gain at all reaches PM 45 deg)."""
-    rho = np.linspace(APPROACH_STANDOFF_M, TIER1_START_M+.1, n)
-    return [(float(r), float(min(cfg['max_speed'], k_rho*(r-APPROACH_STANDOFF_M))/r)) for r in rho]
+    rho = np.linspace(standoff, TIER1_START_M+.1, n)
+    return [(float(r), float(min(cfg['max_speed'], k_rho*(r-standoff))/r)) for r in rho]
 
 
-def approach_margins(cfg, k_rho, k_beta, T=None, lag_scale=1.):
+def approach_margins(cfg, k_rho, k_beta, T=None, lag_scale=1., standoff=APPROACH_STANDOFF_M):
     """Loop-at-a-time margins of a Tier 1 approach law on the LTV model, frozen along the approach envelope.
 
     Range:   L(s) = k_rho e^{-sT} / (s (tau_v s + 1))
@@ -113,7 +113,7 @@ def approach_margins(cfg, k_rho, k_beta, T=None, lag_scale=1.):
     tv, tw = cfg['tau_speed']*lag_scale, cfg['tau_steer']*lag_scale
     pm_r, wc_r, dm_r, gm_r = _margins(w, k_rho/(w*np.hypot(1, w*tv)), -w*T-np.pi/2-np.arctan(w*tv))
     rows = []
-    for rho, a in approach_envelope(cfg, k_rho):
+    for rho, a in approach_envelope(cfg, k_rho, standoff=standoff):
         g = 1.+cfg.get('horn_offset_m', 0.)/rho; k = k_beta(a, rho)
         pm, wc, dm, gm = _margins(w, g*k/(np.hypot(w, a)*np.hypot(1, w*tw)), -w*T-(np.pi-np.arctan2(w, a))-np.arctan(w*tw))
         rows.append(dict(rho=rho, a=a, k_beta=float(k), g=float(g), pm_deg=pm, wc=wc, dm_s=dm, gm_db=gm,
@@ -126,9 +126,10 @@ def approach_margins(cfg, k_rho, k_beta, T=None, lag_scale=1.):
                 min_dm_s=min(r['dm_s'] for r in rows), meets_spec=bool(meets))
 
 
-def approach_meets_o5(cfg, k_rho, k_beta):
+def approach_meets_o5(cfg, k_rho, k_beta, standoff=APPROACH_STANDOFF_M):
     """O5 along the approach with the nominal lags and with the lags scaled by APPROACH_SPEC['lag_scale']."""
-    return all(approach_margins(cfg, k_rho, k_beta, lag_scale=s)['meets_spec'] for s in (1., APPROACH_SPEC['lag_scale']))
+    return all(approach_margins(cfg, k_rho, k_beta, lag_scale=s, standoff=standoff)['meets_spec']
+               for s in (1., APPROACH_SPEC['lag_scale']))
 
 
 def approach_laws(cfg, bearing_rate=None):
@@ -142,9 +143,10 @@ def approach_laws(cfg, bearing_rate=None):
             'LQR (lqi)': (lr, lambda a, r: (a+np.sqrt(a*a+g(r)**2*lb*lb))/g(r))}
 
 
-def largest_bearing_rate(cfg, grid=np.arange(.2, 1.21, .01)):
+def largest_bearing_rate(cfg, grid=np.arange(.2, 1.21, .01), standoff=APPROACH_STANDOFF_M):
     """Design rule: the largest LQR bearing rate lambda_b that meets O5 (approach_meets_o5)."""
-    ok = [round(float(lb), 2) for lb in grid if approach_meets_o5(cfg, *approach_laws(cfg, round(float(lb), 2))['LQR (lqi)'])]
+    ok = [round(float(lb), 2) for lb in grid
+          if approach_meets_o5(cfg, *approach_laws(cfg, round(float(lb), 2))['LQR (lqi)'], standoff=standoff)]
     return max(ok) if ok else None
 
 

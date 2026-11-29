@@ -26,7 +26,7 @@ SCENARIOS = {
 }
 
 FRINGE_DEFAULTS = {'fringe_ln_sd': 0., 'fringe_length_m': .043, 'room_bearing_sd_deg': 0., 'room_length_m': 1.,
-                   'room_range_ln_sd': 0., 'room_range_length_m': 1.}
+                   'room_range_ln_sd': 0., 'room_range_length_m': 1., 'room_range_scale_ref_m': 0.}
 
 # Living-room range law as measured on 28 Nov (29 battery captures, beta = 0, residuals against the
 # pooled n = 1 fit): ln(A_measured/A_model) at the true range. 0.75 m reads ~20 % low (near reflection),
@@ -77,12 +77,17 @@ class MultipathModel:
 
     def gain(self, side, follower, target):
         pos = np.r_[follower[:2], target[:2]]
+        rho = float(np.linalg.norm(target[:2]-follower[:2]))
         e = self.p['fringe_ln_sd']*self.fast[side](pos)
         e += side*self.p['room_bearing_sd_deg']*self.room(pos)/(2*self.h_deg)
         if self.room_range is not None:
-            e += self.p['room_range_ln_sd']*self.room_range(pos)
+            # Reflected-to-direct amplitude grows about linearly with range, so with room_range_scale_ref_m
+            # the pose-to-pose range field holds its sd there and scales as rho/ref (0 = range-independent,
+            # as calibrated for Tier 1). The bearing terms keep their sd, measured at about 1-1.5 m.
+            scale = rho/self.p['room_range_scale_ref_m'] if self.p['room_range_scale_ref_m'] > 0 else 1.
+            e += scale*self.p['room_range_ln_sd']*self.room_range(pos)
         if self.table is not None:
-            e += float(np.interp(np.linalg.norm(target[:2]-follower[:2]), self.table[:, 0], self.table[:, 1]))
+            e += float(np.interp(rho, self.table[:, 0], self.table[:, 1]))
         return float(np.exp(e))
 
 
@@ -116,6 +121,10 @@ def run_simulation(cfg, scenario='nominal', seed=0, record=True):
     tracker = Tracker(cfg)
     # True sensor may differ from the calibrated model: constant boresight error = bearing bias.
     sensor = dict(cfg, boresight_deg=cfg['boresight_deg']+spec.get('boresight_error_deg', 0.))
+    # The room's diffuse field may differ from the estimator's model (world_diffuse_amplitude).
+    sensor['diffuse_amplitude'] = spec.get('world_diffuse_amplitude', cfg.get('diffuse_amplitude', 0.))
+    if 'world_amplitude_constant' in spec:
+        sensor['amplitude_constant'] = spec['world_amplitude_constant']
     mp_params = {k: float(spec.get(k, cfg.get(k, v))) for k, v in FRINGE_DEFAULTS.items()}
     range_table = spec.get('range_bias_table', cfg.get('range_bias_table'))
     multipath = MultipathModel(mp_params, cfg, seed, range_table) \

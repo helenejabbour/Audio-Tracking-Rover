@@ -20,6 +20,10 @@ class Node:
 class Observer:
     def __init__(self, cfg):
         self.cfg = cfg
+        # Operator-declared stationary beacon (approach mission, approach_stationary_target): the target
+        # velocity is known to be zero, so every pair of the approach is averaged into one position,
+        # and the only process noise is the error of the follower's own dead-reckoned motion.
+        self.stationary = bool(cfg.get('approach_stationary_target')) and cfg.get('mission', 'follow') == 'approach'
         self.nodes = []
         self.last_measurement = -np.inf
         self.last_nis = None
@@ -43,12 +47,20 @@ class Observer:
         initial_speed = 0. if self.cfg.get('mission','follow') == 'approach' else self.cfg['nominal_speed']
         x = np.array([rho*c, rho*s, initial_speed, 0.])
         P = np.zeros((4, 4)); P[:2, :2] = J @ measurement.covariance @ J.T
-        P[2:, 2:] = .15**2*np.eye(2)
+        if not self.stationary:
+            P[2:, 2:] = .15**2*np.eye(2)
         self.nodes = [Node(measurement.time, x, P)]
         self.last_measurement = measurement.time
 
     def _predict(self, x, P, dt, u):
-        return cartesian_transition(x, P, dt, *u, self.cfg['process_acceleration_noise'], self.cfg.get('horn_offset_m', 0.))
+        offset = self.cfg.get('horn_offset_m', 0.)
+        if not self.stationary:
+            return cartesian_transition(x, P, dt, *u, self.cfg['process_acceleration_noise'], offset)
+        # Zero target velocity with zero covariance stays zero through F and every Kalman update.
+        x, P = cartesian_transition(x, P, dt, *u, 0., offset)
+        q = ((self.cfg.get('odometry_noise_rel', .15)*u[0])**2 + self.cfg.get('stationary_position_noise', 1e-5))*dt
+        P = P.copy(); P[:2, :2] += q*np.eye(2)
+        return x, P
 
     def predict(self, now, speed, yaw):
         if not self.nodes:
