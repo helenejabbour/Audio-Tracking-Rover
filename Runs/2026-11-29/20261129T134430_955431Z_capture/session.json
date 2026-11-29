@@ -1,0 +1,12 @@
+{
+  "port": "/dev/ttyUSB0",
+  "label": "T4_horn_phi20_r1.00",
+  "rho": 1.0,
+  "beta": 0.0,
+  "phi": 20.0,
+  "delta": 50,
+  "settle_ms": 40,
+  "duration": 20.0,
+  "notes": "29 Nov horn-centre test, phi 20, vol 80 %, battery, motors off, floor",
+  "config": "/home/pi/rover1_trial.json"
+}

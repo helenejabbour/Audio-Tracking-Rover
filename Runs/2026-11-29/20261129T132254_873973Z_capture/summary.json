@@ -1,0 +1,10 @@
+{
+  "n": 42,
+  "valid": 41,
+  "bins_rows": 41,
+  "tone_hz": null,
+  "bad_crc_or_format": 0,
+  "firmware": [],
+  "hardware_motion": false,
+  "error": null
+}
