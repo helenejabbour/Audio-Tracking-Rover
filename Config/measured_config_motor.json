@@ -73,6 +73,11 @@
   "mission": "follow",
   "approach_range_gain": 0.8,
   "approach_bearing_gain": 1.0,
+  "approach_design": {
+    "range_rate": 0.9,
+    "bearing_rate": 0.6,
+    "source": "28 Nov: Tier 1 state feedback on the LTV approach model (rover.model.approach_gains). Design rule (rover.phase_e.largest_bearing_rate): the largest bearing rate meeting the progress-report O5 (PM >= 45 deg, GM >= 6 dB with the delay; revised O5 delay margin >= T_eff) at every point of the fastest approach v = min(v_max, k_rho (rho - 1.0)), with T_eff, the measured horn offset (13 cm) of Config/measured_config.json, and the provisional actuator lags both as given and x1.5. Result 0.60 (worst PM 48 deg, GM 9.4 dB, delay margin 1.02 s); range 0.9 (PM 53 deg, GM 8.8 dB). The legacy fixed gains 0.8 / 1.0 fail O5 (42 deg)."
+  },
   "lqr_q": [
     6.0,
     2.0,
@@ -204,6 +209,8 @@
     0.002
   ],
   "noise_to_amplitude_sd": 0.3,
+  "horn_offset_m": 0.13,
+  "front_overhang_m": 0.09,
   "sim_reported_noise": 7.9,
   "hardware": {
     "speed_table": [
@@ -283,6 +290,8 @@
     "speed_table": "rover.identify fit, Runs/2026-11-28/20261128T155805_660561Z_identify_speed: PWM 25/45/80 -> 0.041/0.100/0.203 m/s; listening while driving validated at PWM 45 and 80 (100 % valid, 0 % clip, volume 80 %)",
     "fringe_ln_sd / room_bearing_sd_deg": "0 in the config (phase_e.json convention); the s1 measured level (0.144, 23 deg) is applied per scenario by rover.phase_e. For other simulations pass it in the scenario.",
     "transport_delay / max_steer_deg": "Config/rover1_hardware.json (identify latency / steer, 27 Nov)",
-    "wheelbase": "SunFounder PiCar-V manual, minimum turning radius 138 mm at 45 deg"
+    "wheelbase": "SunFounder PiCar-V manual, minimum turning radius 138 mm at 45 deg; taped axle to axle 14 cm (28 Nov)",
+    "horn_offset_m / front_overhang_m": "taped 28 Nov on rover1: rear axle to horn pivot 13 cm, pivot to front-most point 9 cm. The pivot is the sensor point: ranges, the stand-off and clearance are pivot-referenced, so the bumper gap is clearance - 0.09 m. The offset raises the yaw-rate gain on the bearing to 1 + l/rho (+17 % at 0.75 m) and makes the pivot swing on a 13 cm radius when the rover yaws (rover.model.cartesian_transition)",
+    "heights (not in the model)": "horn axis 19 cm, speaker top 11 cm (upward-firing driver), range taped along the floor. Slant range and elevation change A by < 1 % at 0.75 m; a two-ray floor-reflection model with these heights gives the wrong sign at 0.75 m, so the measured range-law table stays empirical"
   }
 }

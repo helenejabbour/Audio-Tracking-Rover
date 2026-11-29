@@ -7,3 +7,8 @@ _local/
 Local/
 # beacon WAVs are 52 MB each; regenerate with Tools/make_tone.py
 Data/stimuli/*.wav
+# internal notes stay local; the root README and the generated run reports are kept
+*.md
+!/README.md
+!Runs/**/REPORT.md
+Unused_Data/

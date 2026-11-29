@@ -34,7 +34,7 @@ B2_RHO = [1.000, 1.015, 1.030, 1.045, 1.060, 1.075]   # radial shifts of 1.5 cm
 E3_POSES = [(0.75, -30), (0.75, 15), (1.0, 0), (1.5, -30), (1.5, 0), (1.5, 30)]
 
 
-# horn12 session (NEXT_STEPS "Next session (horn12)", trimmed for Tier 1): B0 training sweeps span the
+# horn12 session, trimmed for Tier 1: B0 training sweeps span the
 # approach ranges and one off-axis line; E3 holds out new floor positions (none on a training line).
 H12_B0_LINES = [(0.75, 0), (1.0, 0), (1.5, 0), (2.0, 0), (1.0, -20)]   # (rho, beta) per phi_c sweep
 H12_E3_POSES = [(1.2, -30), (1.2, -15), (1.2, 0), (1.2, 15), (1.2, 30),

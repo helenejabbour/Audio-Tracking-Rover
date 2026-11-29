@@ -6,7 +6,7 @@
         --out Config/measured_config_motor.json                                          # drive at PWM 45
 
 Sources (28 Nov 2026):
-  sensor   K, n, sigma: pooled per-pair fit, s1 (20 Nov) + A2 (28 Nov), 1.0-1.5 m (Local/Docs/A2_RANGE_REFERENCE.md)
+  sensor   K, n, sigma: pooled per-pair fit, s1 (20 Nov) + A2 (28 Nov, Runs/2026-11-28 R_mt_* captures), 1.0-1.5 m
   bearing  bin_model: Runs/2026-11-28/20261128T062919_226852Z_bearing_cal (s1 B0 -> E3 held out 27.6 deg RMS)
   vehicle  steering table, transport delay: Config/rover1_hardware.json (27 Nov identify runs)
 """
@@ -56,7 +56,9 @@ def main():
     vehicle = {
         'transport_delay': hw['vehicle']['transport_delay'],    # 0.0254 s, identify latency 27 Nov
         'max_steer_deg': hw['vehicle']['max_steer_deg'],        # 45 deg, steering table 27 Nov
-        'wheelbase': 0.138,                                     # SunFounder manual: R_min = 138 mm at 45 deg
+        'wheelbase': 0.138,                                     # SunFounder manual: R_min = 138 mm at 45 deg; taped 14 cm
+        'horn_offset_m': 0.13,                                  # taped 28 Nov: rear axle -> horn pivot (M1)
+        'front_overhang_m': 0.09,                               # taped 28 Nov: horn pivot -> front-most point (M2)
     }
     # mission / desired_range stay at the phase_e design point (follow, d* = 1.4 m): rover.phase_e designs there
     # and overrides per tier; Tier 1 on hardware passes --mission approach --desired-range 1.0 on the command line.
@@ -105,7 +107,14 @@ def main():
         'fringe_ln_sd / room_bearing_sd_deg': '0 in the config (phase_e.json convention); the s1 measured level (0.144, 23 deg) '
             'is applied per scenario by rover.phase_e. For other simulations pass it in the scenario.',
         'transport_delay / max_steer_deg': 'Config/rover1_hardware.json (identify latency / steer, 27 Nov)',
-        'wheelbase': 'SunFounder PiCar-V manual, minimum turning radius 138 mm at 45 deg',
+        'wheelbase': 'SunFounder PiCar-V manual, minimum turning radius 138 mm at 45 deg; taped axle to axle 14 cm (28 Nov)',
+        'horn_offset_m / front_overhang_m': 'taped 28 Nov on rover1: rear axle to horn pivot 13 cm, pivot to front-most point 9 cm. '
+            'The pivot is the sensor point: ranges, the stand-off and clearance are pivot-referenced, so the bumper gap is '
+            'clearance - 0.09 m. The offset raises the yaw-rate gain on the bearing to 1 + l/rho (+17 % at 0.75 m) and makes '
+            'the pivot swing on a 13 cm radius when the rover yaws (rover.model.cartesian_transition)',
+        'heights (not in the model)': 'horn axis 19 cm, speaker top 11 cm (upward-firing driver), range taped along the floor. '
+            'Slant range and elevation change A by < 1 % at 0.75 m; a two-ray floor-reflection model with these heights '
+            'gives the wrong sign at 0.75 m, so the measured range-law table stays empirical',
     }
     out = ROOT/a.out
     out.write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')

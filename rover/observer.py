@@ -48,7 +48,7 @@ class Observer:
         self.last_measurement = measurement.time
 
     def _predict(self, x, P, dt, u):
-        return cartesian_transition(x, P, dt, *u, self.cfg['process_acceleration_noise'])
+        return cartesian_transition(x, P, dt, *u, self.cfg['process_acceleration_noise'], self.cfg.get('horn_offset_m', 0.))
 
     def predict(self, now, speed, yaw):
         if not self.nodes:

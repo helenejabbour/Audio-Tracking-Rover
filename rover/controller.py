@@ -1,6 +1,6 @@
 """Hybrid acquisition/track/hold/stop supervisor with realizable car commands."""
 import numpy as np
-from .model import design, polar_output
+from .model import approach_gains, design, polar_output
 from .observer import Observer
 from .sensing import estimate
 
@@ -103,9 +103,16 @@ class Tracker:
         safe_speed = max(0., -decel*delay+np.sqrt((decel*delay)**2+2*decel*available))
         x = self.observer.state
         target_speed = np.hypot(x[2], x[3])
+        approach = cfg.get('mission','follow') == 'approach'
+        # With approach_design, the bearing-only label is a real baseline (constant speed, fixed bearing gain,
+        # range used only for the stop); without it all labels share the legacy fixed-gain approach law.
+        baseline = approach and cfg['controller'] == 'bearing_only' and cfg.get('approach_design') is not None
+        k_rho = k_beta = None
+        if approach and not baseline:
+            k_rho, k_beta = approach_gains(cfg, rho, self.speed_est, cfg['controller'])
         terminal_braking = self.speed_est**2/(2*cfg['braking_deceleration'])+self.speed_est*cfg['dt']+.02
-        terminal_band = max(terminal_braking,cfg['min_speed']/cfg['approach_range_gain']+.02)
-        if cfg.get('mission','follow') == 'approach' and rho <= cfg['desired_range']+terminal_band:
+        terminal_band = terminal_braking if k_rho is None else max(terminal_braking,cfg['min_speed']/k_rho+.02)
+        if approach and rho <= cfg['desired_range']+terminal_band:
             self.stop_latched = True
             self.stop_reason = 'stationary_target_standoff'
             return self._stop('STOP', self.stop_reason)
@@ -115,9 +122,12 @@ class Tracker:
         error = rho-cfg['desired_range']
         u = -self.K @ np.array([error, beta, eps, self.integral])
         desired_speed = cfg['baseline_speed'] if cfg['controller'] == 'bearing_only' else cfg['nominal_speed']+u[0]
-        if cfg.get('mission','follow') == 'approach':
-            desired_speed = cfg['approach_range_gain']*error
-            u[1] = cfg['approach_bearing_gain']*beta
+        if baseline:
+            desired_speed = cfg['baseline_speed']
+            u[1] = cfg['baseline_bearing_gain']*beta
+        elif approach:
+            desired_speed = k_rho*error
+            u[1] = k_beta*beta
         speed = float(np.clip(desired_speed, 0, min(cfg['max_speed'], safe_speed)))
         # Large bearing => reduce forward speed while retaining feasible curvature.
         speed *= max(.25, np.cos(beta)**2)
@@ -133,8 +143,9 @@ class Tracker:
             self.integral = float(np.clip(self.integral+cfg['dt']*(error+unwind),
                                          -cfg['integral_limit'], cfg['integral_limit']))
         self.mode, self.reason = 'TRACK', 'tracking'
-        self.speed_command, self.steer_command = speed, steering
-        return speed, steering
+        # Plain floats: numpy scalars leak into logs and JSON summaries otherwise.
+        self.speed_command, self.steer_command = float(speed), float(steering)
+        return self.speed_command, self.steer_command
 
     def _stop(self, mode, reason):
         self.mode, self.reason = mode, reason

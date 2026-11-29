@@ -1,9 +1,6 @@
 # Audio Tracking Rover
 
-Engineering reference implementation for EECE 660 / MECH 653. Findings across all data:
-[`Docs/DATA_FINDINGS.md`](Docs/DATA_FINDINGS.md); room calibration runbook: [`Docs/ROOM_CALIBRATION.md`](Docs/ROOM_CALIBRATION.md).
-
-Run index: [`Runs/README.md`](Runs/README.md).
+Engineering reference implementation for EECE 660 / MECH 653.
 
 The original report, data, MATLAB model and proof-of-concept scripts are retained.
 The validated software path is `rover/`, with timestamped experiments in `Runs/`.
@@ -28,13 +25,12 @@ driving. Hardware motion requires an explicit calibrated configuration and `--dr
 | `firmware/archive/` | Older sketches: wired and wireless v1, and the POC sketches (`poc/`, `poc_0_test_mic/`) |
 | `Matlab/` | Phase E design `acoustic_pursuit_design.m` and Simulink loop `acoustic_pursuit_loop.slx` (both read `Config/phase_e.json`), gain cross-check `rover_reference_design.m`, measured horn parameters |
 | `Hardware/` | Mechanical design files (horn and tube) |
-| `Data/raw/` | Raw hardware logs, one folder per experiment (E0–E4, `small_Exp3`); index in [`Data/raw/README.md`](Data/raw/README.md). `2026-10-22_E0_baseline/` is the legacy static log used for replay |
+| `Data/raw/` | Raw hardware logs, one folder per experiment (E0–E4, `small_Exp3`, `S_right45`). `2026-10-22_E0_baseline/` is the legacy static log used for replay |
 | `Data/poc/`, `Data/stimuli/`, `Data/corrections.csv` | POC sweep results, beacon specs (regenerate the `.wav` files with `Tools/make_tone.py`), ground-truth corrections for raw logs (raw logs are never edited) |
-| `Tools/` | Logging, plotting and beacon utilities (`esp_logger.py`, `plot_directivity.py`, `make_tone.py`, `beacon_spec.py`), Phase B session and analysis (`phase_b_session.py`, `phase_b_multitone.py`), Pi readiness check (`pi_check.py`) |
+| `Tools/` | Logging, plotting and beacon utilities (`esp_logger.py`, `plot_directivity.py`, `make_tone.py`, `beacon_spec.py`), Phase B session and analysis (`phase_b_session.py`, `phase_b_multitone.py`), capture check (`capture_summary.py`), measured-config builder (`make_measured_config.py`), bearing-model re-zero (`rezero_bin_model.py`), Pi readiness check (`pi_check.py`) |
 | `POC/` | Original proof-of-concept analysis scripts |
-| `Runs/YYYY-MM-DD/<UTC timestamp>_<task>/` | Hardware captures (20–28 Nov), validation, sensitivity, calibration, identification and Phase E runs with config snapshots, metrics and source hashes; one `README.md` index per date |
-| `Docs/` | [`DATA_FINDINGS.md`](Docs/DATA_FINDINGS.md) (findings across all kept data), `ROOM_CALIBRATION.md` and `Progress_Report/` |
-| `Unused_Data/` | Empty, aborted, invalidated, superseded and duplicate data moved out of the tree on 28 Nov; reasons in `MANIFEST.csv` |
+| `Runs/YYYY-MM-DD/<UTC timestamp>_<task>/` | Hardware captures (20–28 Nov), validation, sensitivity, calibration, identification and Phase E runs with config snapshots, metrics and source hashes; analysis runs also hold a generated `REPORT.md` |
+| `Docs/Progress_Report/` | Progress report source and figures |
 | `Results/control_design/` | Controller design figures with the measured parameters (LQR/LQI/LQE/LQG, structure, bandwidth, governor, demo tiers, Simulink check), from `python -m rover.phase_e` and `Matlab/acoustic_pursuit_design.m` |
 
 Paths are case-sensitive (Pi).

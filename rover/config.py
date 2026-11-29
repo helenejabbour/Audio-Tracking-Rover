@@ -78,6 +78,20 @@ def load_config(path=None):
         raise ValueError('mission must be follow or approach')
     if cfg.get('approach_range_gain',0)<=0 or cfg.get('approach_bearing_gain',0)<=0:
         raise ValueError('approach gains must be positive')
+    off = cfg.get('horn_offset_m', 0.)
+    if not (isinstance(off, (int, float)) and math.isfinite(off) and 0 <= off < cfg['range_domain'][0]):
+        raise ValueError('horn_offset_m (rear axle to horn pivot) must be >= 0 and below the range domain')
+    overhang = cfg.get('front_overhang_m')
+    if overhang is not None and not 0 <= overhang < cfg['clearance']:
+        raise ValueError('clearance is measured from the horn pivot: it must exceed front_overhang_m (pivot to bumper)')
+    ad = cfg.get('approach_design')
+    if ad is not None:
+        try:
+            rates = [float(ad['range_rate']), float(ad['bearing_rate'])]
+        except (KeyError, TypeError, ValueError):
+            raise ValueError('approach_design needs numeric range_rate and bearing_rate (1/s)')
+        if not all(math.isfinite(r) and 0 < r <= 5 for r in rates):
+            raise ValueError('approach_design rates must be in (0, 5] 1/s')
     if not (0 < cfg['max_steer_deg'] < 60 and 0 < cfg['horn_limit_deg'] <= 85 and
             cfg['clearance'] > 0 and cfg['stop_margin'] >= 0 and cfg['transport_delay'] >= 0 and
             cfg['pair_gap'] > 0 and cfg['amplitude_noise'] >= 0 and cfg['range_noise_floor'] > 0 and

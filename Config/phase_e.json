@@ -73,6 +73,11 @@
   "mission": "follow",
   "approach_range_gain": 0.8,
   "approach_bearing_gain": 1.0,
+  "approach_design": {
+    "range_rate": 0.9,
+    "bearing_rate": 0.6,
+    "source": "28 Nov: Tier 1 state feedback on the LTV approach model (rover.model.approach_gains). Design rule (rover.phase_e.largest_bearing_rate): the largest bearing rate meeting the progress-report O5 (PM >= 45 deg, GM >= 6 dB with the delay; revised O5 delay margin >= T_eff) at every point of the fastest approach v = min(v_max, k_rho (rho - 1.0)), with T_eff, the measured horn offset (13 cm) of Config/measured_config.json, and the provisional actuator lags both as given and x1.5. Result 0.60 (worst PM 48 deg, GM 9.4 dB, delay margin 1.02 s); range 0.9 (PM 53 deg, GM 8.8 dB). The legacy fixed gains 0.8 / 1.0 fail O5 (42 deg)."
+  },
   "lqr_q": [
     6.0,
     2.0,

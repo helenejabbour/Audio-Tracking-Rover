@@ -30,9 +30,9 @@ INK, INK2, GRID, REF = '#0b0b0b', '#52514e', '#e4e3df', '#8a8984'
 LEVELS = {'none': {}, 'horn12 target': dict(fringe_ln_sd=.07, room_bearing_sd_deg=10.),
           's1 measured': dict(fringe_ln_sd=.144, room_bearing_sd_deg=23., room_range_ln_sd=.08,
                               range_bias_table=S1_RANGE_BIAS_TABLE)}
-# Pre-registered Tier 1 criterion (Local/Docs/NEXT_STEPS_SHORT.md, QW4): stop at 1.0 +- 0.2 m, no contact, within 60 s.
+# Tier 1 success criterion, fixed before the hardware trials: stop at 1.0 +- 0.2 m, no contact, within 60 s.
 TIER1_TOLERANCE_M = 0.2
-TIER1_START_M = 1.75   # main start of the hardware trials (NEXT_STEPS_SHORT.md D2, changed from 2.0 m on 28 Nov)
+TIER1_START_M = 1.75   # start of the hardware trials, inside the indoor range domain
 LEVEL_COLORS = [BLUE, ORANGE, AQUA]
 
 
@@ -51,7 +51,7 @@ def effective_delay(cfg):
 
 
 def augmented(cfg):
-    A, B, E, C = linear_model(cfg['nominal_speed'], cfg['desired_range'])
+    A, B, E, C = linear_model(cfg['nominal_speed'], cfg['desired_range'], cfg.get('horn_offset_m', 0.))
     Aa = np.zeros((4, 4)); Aa[:3, :3] = A; Aa[3, 0] = 1
     return A, B, E, C, Aa, np.vstack([B, np.zeros((1, 2))])
 
@@ -76,13 +76,96 @@ def loop_margins(K, cfg, T=None):
     return out
 
 
+# Progress-report O5 (PM >= 45 deg, GM >= 6 dB with the delay) plus the revised O5 delay margin >= T_eff,
+# required along the actual Tier 1 approach and with the provisional actuator lags scaled by up to lag_scale.
+APPROACH_SPEC = {'pm_deg': 45., 'gm_db': 6., 'lag_scale': 1.5}
+APPROACH_STANDOFF_M = 1.0
+
+
+def _margins(w, mag, phase):
+    """PM, crossover, delay margin and upper gain margin (first -180 deg crossing above crossover)."""
+    i = np.flatnonzero(np.diff(np.sign(mag-1)))
+    if not len(i):
+        return np.nan, np.nan, np.nan, np.nan
+    i = i[-1]; pm = 180+np.degrees(phase[i])
+    j = [x for x in np.flatnonzero(np.diff(np.sign(phase+np.pi))) if x > i]
+    gm = float(20*np.log10(1/mag[j[0]])) if j else np.inf
+    return float(pm), float(w[i]), float(np.radians(pm)/w[i]), gm
+
+
+def approach_envelope(cfg, k_rho, n=60):
+    """(rho, a) along the fastest possible Tier 1 approach: v = min(v_max, k_rho (rho - d*)), a = v/rho,
+    from the stand-off to the start (+0.1 m). Full speed at rho_min never occurs: the speed law has
+    already brought v to ~0 there (at a = v_max/rho_min no gain at all reaches PM 45 deg)."""
+    rho = np.linspace(APPROACH_STANDOFF_M, TIER1_START_M+.1, n)
+    return [(float(r), float(min(cfg['max_speed'], k_rho*(r-APPROACH_STANDOFF_M))/r)) for r in rho]
+
+
+def approach_margins(cfg, k_rho, k_beta, T=None, lag_scale=1.):
+    """Loop-at-a-time margins of a Tier 1 approach law on the LTV model, frozen along the approach envelope.
+
+    Range:   L(s) = k_rho e^{-sT} / (s (tau_v s + 1))
+    Bearing: L(s) = g k_beta(a, rho) e^{-sT} / ((s - a)(tau_w s + 1)), one open-loop RHP pole at a = v/rho,
+             g = 1 + l/rho (horn offset); closed loop needs g k_beta > a.
+    Phases unwrapped analytically; delay margin = PM / omega_c beyond T. lag_scale multiplies tau_v, tau_w."""
+    T = effective_delay(cfg) if T is None else T
+    w = np.logspace(-3, 1.5, 8000)
+    tv, tw = cfg['tau_speed']*lag_scale, cfg['tau_steer']*lag_scale
+    pm_r, wc_r, dm_r, gm_r = _margins(w, k_rho/(w*np.hypot(1, w*tv)), -w*T-np.pi/2-np.arctan(w*tv))
+    rows = []
+    for rho, a in approach_envelope(cfg, k_rho):
+        g = 1.+cfg.get('horn_offset_m', 0.)/rho; k = k_beta(a, rho)
+        pm, wc, dm, gm = _margins(w, g*k/(np.hypot(w, a)*np.hypot(1, w*tw)), -w*T-(np.pi-np.arctan2(w, a))-np.arctan(w*tw))
+        rows.append(dict(rho=rho, a=a, k_beta=float(k), g=float(g), pm_deg=pm, wc=wc, dm_s=dm, gm_db=gm,
+                         low_margin_db=float(20*np.log10(g*k/a)) if a > 0 else np.inf))
+    worst = min(rows, key=lambda r: (r['pm_deg'] if r['pm_deg'] == r['pm_deg'] else -1e9))
+    ok = lambda pm, gm, dm: pm >= APPROACH_SPEC['pm_deg'] and gm >= APPROACH_SPEC['gm_db'] and dm >= T
+    meets = ok(pm_r, gm_r, dm_r) and all(ok(r['pm_deg'], r['gm_db'], r['dm_s']) for r in rows)
+    return dict(T_eff=T, lag_scale=lag_scale, range=dict(k=k_rho, pm_deg=pm_r, wc=wc_r, dm_s=dm_r, gm_db=gm_r),
+                bearing=rows, worst_bearing=worst, min_gm_db=min(r['gm_db'] for r in rows),
+                min_dm_s=min(r['dm_s'] for r in rows), meets_spec=bool(meets))
+
+
+def approach_meets_o5(cfg, k_rho, k_beta):
+    """O5 along the approach with the nominal lags and with the lags scaled by APPROACH_SPEC['lag_scale']."""
+    return all(approach_margins(cfg, k_rho, k_beta, lag_scale=s)['meets_spec'] for s in (1., APPROACH_SPEC['lag_scale']))
+
+
+def approach_laws(cfg, bearing_rate=None):
+    """k_beta(a, rho) of the three approach laws compared in Tier 1 (fixed legacy, scheduled PP, scheduled LQR),
+    as rover.model.approach_gains computes them."""
+    d = cfg.get('approach_design') or {'range_rate': cfg['approach_range_gain'], 'bearing_rate': cfg['approach_bearing_gain']}
+    lr, lb = float(d['range_rate']), float(d['bearing_rate'] if bearing_rate is None else bearing_rate)
+    g = lambda r: 1.+cfg.get('horn_offset_m', 0.)/r
+    return {'legacy fixed': (cfg['approach_range_gain'], lambda a, r: cfg['approach_bearing_gain']),
+            'pole placement': (lr, lambda a, r: (a+lb)/g(r)),
+            'LQR (lqi)': (lr, lambda a, r: (a+np.sqrt(a*a+g(r)**2*lb*lb))/g(r))}
+
+
+def largest_bearing_rate(cfg, grid=np.arange(.2, 1.21, .01)):
+    """Design rule: the largest LQR bearing rate lambda_b that meets O5 (approach_meets_o5)."""
+    ok = [round(float(lb), 2) for lb in grid if approach_meets_o5(cfg, *approach_laws(cfg, round(float(lb), 2))['LQR (lqi)'])]
+    return max(ok) if ok else None
+
+
+def _json_safe(x):
+    """Non-finite floats (e.g. an infinite gain margin) become null: analysis.json is strict JSON."""
+    if isinstance(x, dict):
+        return {k: _json_safe(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_json_safe(v) for v in x]
+    if isinstance(x, float) and not np.isfinite(x):
+        return None
+    return x
+
+
 def pp(cfg, wn):
     return dict(cfg, controller='place', range_poles=[-wn, -1.5*wn], bearing_poles=[-wn, -1.4*wn])
 
 
 def gramians(cfg, v0, T=6., n=400):
     """Finite-horizon controllability/observability Gramians in tolerance-scaled coordinates."""
-    A, B, _, C = linear_model(v0, cfg['desired_range'])
+    A, B, _, C = linear_model(v0, cfg['desired_range'], cfg.get('horn_offset_m', 0.))
     Sx = np.diag([.15, np.deg2rad(10), np.deg2rad(20)]); Su = np.diag([.1, .3])
     Sy = np.diag([cfg['range_noise_floor_rel']*cfg['desired_range'], np.deg2rad(cfg['bearing_noise_floor_deg'])])
     As = np.linalg.solve(Sx, A@Sx); Bs = np.linalg.solve(Sx, B@Su); Cs = np.linalg.solve(Sy, C@Sx)
@@ -96,7 +179,7 @@ def gramians(cfg, v0, T=6., n=400):
 
 def design_observer(cfg, Tm):
     """Linear 5-state Kalman observer [d_rho, beta, eps, dv_t, w_t] at the measurement period (same as MATLAB)."""
-    A, B, E, C = linear_model(cfg['nominal_speed'], cfg['desired_range'])
+    A, B, E, C = linear_model(cfg['nominal_speed'], cfg['desired_range'], cfg.get('horn_offset_m', 0.))
     Ao = np.block([[A, E], [np.zeros((2, 5))]]); Co = np.hstack([C, np.zeros((2, 2))])
     Phim = expm(Ao*Tm); Qm = np.diag(cfg['observer_qw'])*Tm
     Rm = np.diag([(cfg['range_noise_floor_rel']*cfg['desired_range'])**2, np.deg2rad(cfg['bearing_noise_floor_deg'])**2])
@@ -108,8 +191,8 @@ def design_observer(cfg, Tm):
 def tier_spec(tier, level):
     mp = LEVELS[level]
     if tier == 1:
-        # Start 1.75 m (= 1.0 + 0.75, +-0.1 m), decided 28 Nov: inside the indoor range domain, where the
-        # reverberant floor cannot read as the stand-off (2.0 m start: 54 %, 1.75 m: 83 %, 24 seeds).
+        # Start 1.75 m (= 1.0 + 0.75, +-0.1 m): inside the indoor range domain, where the reverberant
+        # floor cannot read as the stand-off (2.0 m start: 54 %, 1.75 m: 83 %, 24 seeds).
         return dict(SCENARIOS['stationary_target'], initial_range_offset=TIER1_START_M-1.0, **mp), dict(desired_range=1.0)
     if tier == 2:
         return dict(target_speed=.10, **mp), dict(desired_range=1.2)
@@ -123,7 +206,9 @@ def tier_outcome(tier, cfg, m, rows):
     if tier == 1:
         # rows end at cfg['duration'] (60 s), so a latched stand-off was reached within the time limit.
         ok = rows[-1][14] == 'stationary_target_standoff' and safe and abs(a[-1, 1]-cfg['desired_range']) <= TIER1_TOLERANCE_M
-        return dict(success=bool(ok), final_range=float(a[-1, 1]), safe=bool(safe))
+        stop = next((r[0] for r in rows if r[14] == 'stationary_target_standoff'), np.nan)
+        return dict(success=bool(ok), final_range=float(a[-1, 1]), range_error=float(a[-1, 1]-cfg['desired_range']),
+                    stop_time=float(stop), safe=bool(safe))
     ok = m['tracking_fraction'] >= .9 and abs(rng_err) <= .15 and brms <= 20 and safe
     return dict(success=bool(ok), range_error=rng_err, bearing_rms=brms, tracking=m['tracking_fraction'], safe=bool(safe))
 
@@ -221,7 +306,7 @@ def main(argv=None):
     # ---- 5/6. tiers -------------------------------------------------------------------------------------
     tiers = {}
     for tier in (1, 2, 3):
-        ctrls = ['lqi'] if tier == 1 else ['lqi', 'place', 'bearing_only']
+        ctrls = ['lqi', 'place', 'bearing_only']
         for c in ctrls:
             for lvl in LEVELS:
                 spec, over = tier_spec(tier, lvl); cc = dict(cfg, controller=c, **over); outs = []
@@ -253,7 +338,7 @@ def main(argv=None):
              3: 'Tier 3  following with a turn\n(0.18 m/s, d* = 1.4 m)'}
     summary = {}
     for ax, tier in zip(axs, (1, 2, 3)):
-        ctrls = ['lqi'] if tier == 1 else ['lqi', 'place', 'bearing_only']; width = .8/len(ctrls); x = np.arange(len(LEVELS))
+        ctrls = ['lqi', 'place', 'bearing_only']; width = .8/len(ctrls); x = np.arange(len(LEVELS))
         for j, (c, col) in enumerate(zip(ctrls, [BLUE, ORANGE, AQUA])):
             rate = [100*np.mean([o['success'] for o in tiers[f'{tier}|{c}|{l}']]) for l in LEVELS]
             summary[f'{tier}|{c}'] = rate
@@ -268,15 +353,45 @@ def main(argv=None):
     fig.tight_layout(rect=(0, 0, 1, .86)); fig.savefig(out/'fig6_tiers.png', dpi=160); plt.close(fig)
     res['tiers'] = {k: {'success_rate': float(np.mean([o['success'] for o in v])),
                         'mean_range_error_m': float(np.nanmean([o.get('range_error', np.nan) for o in v])) if 'range_error' in v[0] else None,
+                        'sd_range_error_m': float(np.nanstd([o.get('range_error', np.nan) for o in v])) if 'range_error' in v[0] else None,
+                        'mean_stop_time_s': float(np.nanmean([o['stop_time'] for o in v])) if 'stop_time' in v[0] and
+                        np.isfinite([o['stop_time'] for o in v]).any() else None,
                         'mean_bearing_rms_deg': float(np.nanmean([o.get('bearing_rms', np.nan) for o in v])) if 'bearing_rms' in v[0] else None,
                         'mean_tracking': float(np.nanmean([o.get('tracking', np.nan) for o in v])) if 'tracking' in v[0] else None}
                     for k, v in tiers.items()}
+
+    # ---- 7. Tier 1 approach design on the LTV model --------------------------------------------------
+    laws = approach_laws(cfg); res['approach'] = {}
+    fig, axs = plt.subplots(1, 3, figsize=(10.5, 3.3))
+    for (name, (k_r, kb)), col in zip(laws.items(), [REF, ORANGE, BLUE]):
+        m = approach_margins(cfg, k_r, kb); m15 = approach_margins(cfg, k_r, kb, lag_scale=APPROACH_SPEC['lag_scale'])
+        res['approach'][name] = dict(m, meets_o5=bool(m['meets_spec'] and m15['meets_spec']), lagged=m15)
+        r_ = [r['rho'] for r in m['bearing']]
+        axs[0].plot(r_, [r['pm_deg'] for r in m['bearing']], color=col, label=name)
+        axs[1].plot(r_, [r['dm_s'] for r in m['bearing']], color=col, label=name)
+        if name == 'LQR (lqi)':
+            axs[0].plot(r_, [r['pm_deg'] for r in m15['bearing']], color=col, ls=':', lw=1.4, label=f"LQR, lags ×{APPROACH_SPEC['lag_scale']:g}")
+            axs[1].plot(r_, [r['dm_s'] for r in m15['bearing']], color=col, ls=':', lw=1.4)
+    res['approach_design_rule_bearing_rate'] = largest_bearing_rate(cfg)
+    axs[0].axhline(APPROACH_SPEC['pm_deg'], color=REF, ls='--', lw=1); axs[1].axhline(T_eff, color=REF, ls='--', lw=1)
+    for ax, lab in [(axs[0], 'bearing phase margin [deg]'), (axs[1], 'bearing delay margin beyond T_eff [s]')]:
+        ax.set_xlabel('range along the approach ρ [m]'); ax.set_ylabel(lab)
+    axs[0].legend(fontsize=7); axs[0].set_title('7a  PM along the approach (O5 dashed)')
+    axs[1].set_title('7b  delay margin (≥ T_eff dashed)')
+    ctrl_names = {'lqi': 'LQR (lqi)', 'place': 'pole placement', 'bearing_only': 'baseline'}
+    axs[2].axhspan(1-TIER1_TOLERANCE_M, 1+TIER1_TOLERANCE_M, color=GRID, lw=0, zorder=0)
+    for j, (c, col) in enumerate(zip(['lqi', 'place', 'bearing_only'], [BLUE, ORANGE, AQUA])):
+        f = [o['final_range'] for o in tiers[f'1|{c}|s1 measured']]
+        axs[2].scatter(np.full(len(f), j)+np.linspace(-.15, .15, len(f)), f, color=col, s=14, zorder=3)
+    axs[2].set_xticks(range(3)); axs[2].set_xticklabels([ctrl_names[c] for c in ['lqi', 'place', 'bearing_only']], fontsize=8)
+    axs[2].set_ylabel('final true range [m]'); axs[2].set_title('7c  Tier 1 stops at s1 (grey = pass)')
+    fig.tight_layout(); fig.savefig(out/'fig7_approach.png', dpi=160); plt.close(fig)
 
     # ---- export ----------------------------------------------------------------------------------------
     from .phase_e_course import course_plots
     res['course'] = course_plots(cfg, out, plt)   # Chapter 6 figures c1..c5 (lecture format)
     res['K'] = K_lqi.tolist(); res['K_place'] = K_pp.tolist(); res['observer_L'] = Lo.tolist()
-    write_json(out/'analysis.json', json.loads(json.dumps(res, default=float)))
+    write_json(out/'analysis.json', _json_safe(json.loads(json.dumps(res, default=float))))
     write_report(out, cfg, res, summary, a.seeds, a.config)
     print(out)
     return out
@@ -310,11 +425,36 @@ def write_report(out, cfg, res, summary, nseeds, config_path='Config/phase_e.jso
               "## Tier outcomes (mean over seeds)", "", "| Tier, controller, multipath | Success | Range error [m] | Bearing RMS [°] | TRACK |", "|---|---|---|---|---|"]
     for k, v in res['tiers'].items():
         f = lambda x, d=2: '—' if x is None or x != x else f'{x:.{d}f}'
-        lines.append(f"| {k.replace('|', ', ')} | {100*v['success_rate']:.0f} % | {f(v['mean_range_error_m'])} | {f(v['mean_bearing_rms_deg'], 1)} | {f(v['mean_tracking'])} |")
+        err = f(v['mean_range_error_m']) + (f" ± {f(v['sd_range_error_m'])}" if v.get('sd_range_error_m') is not None else '')
+        lines.append(f"| {k.replace('|', ', ')} | {100*v['success_rate']:.0f} % | {err} | {f(v['mean_bearing_rms_deg'], 1)} | {f(v['mean_tracking'])} |")
     lines += ["", f"{nseeds} seeds per cell; multipath levels: none; horn12 target (fringe 0.07, room 10°); "
               "s1 measured (fringe 0.144, room 23°, range: 8 % pose-to-pose and the 28 Nov range-law table). "
               f"Tier 1: start {TIER1_START_M:g} ± 0.1 m, β0 within ±15°; success = stand-off latched within {cfg['duration']:.0f} s "
-              f"at |ρ − 1.0| ≤ {TIER1_TOLERANCE_M} m, no clearance violation.", ""]
+              f"at |ρ − 1.0| ≤ {TIER1_TOLERANCE_M} m, no clearance violation. Tier 1 range error = final true range − 1.0 m (mean ± sd).", ""]
+    ap = res.get('approach')
+    if ap:
+        ls = APPROACH_SPEC['lag_scale']; ell = cfg.get('horn_offset_m', 0.)
+        lines += ["## Tier 1 approach law on the LTV model ([7](fig7_approach.png))", "",
+                  "Stationary beacon, small β: $\\dot e = -v$, $\\dot\\beta = a(t)\\beta - g(t)\\omega$ with $a = v/\\rho$, "
+                  f"$g = 1+\\ell/\\rho$ (horn offset ℓ = {ell:.2f} m); open-loop unstable bearing pole, $\\Phi_{{\\beta\\beta}}(t,t_0) = \\rho(t_0)/\\rho(t)$. "
+                  "LQR per channel ($q/r = \\lambda^2$): $v = \\lambda_\\rho e$, $\\omega = (a + \\sqrt{a^2+g^2\\lambda_\\beta^2})\\beta/g$, so "
+                  "$\\dot\\beta = -\\sqrt{a^2+g^2\\lambda_\\beta^2}\\,\\beta$ (exponentially stable at rate ≥ λβ for any a(t)). "
+                  "Pole placement: $\\omega = (a+\\lambda_\\beta)\\beta/g$. Baseline (`bearing_only`): constant speed, fixed bearing gain "
+                  f"{cfg['baseline_bearing_gain']}, range used only for the stop.", "",
+                  f"**O5** (progress report: PM ≥ {APPROACH_SPEC['pm_deg']:.0f}°, GM ≥ {APPROACH_SPEC['gm_db']:.0f} dB with the delay; "
+                  f"revised: delay margin ≥ T_eff = {res['T_eff_s']:.2f} s), checked at every point of the fastest approach "
+                  f"v = min(v_max, k_ρ(ρ − {APPROACH_STANDOFF_M:g})) from the stand-off to the start, with the provisional actuator lags "
+                  f"and with them ×{ls:g}. Design rule: largest λβ meeting it → **{res.get('approach_design_rule_bearing_rate')}** "
+                  f"(config: {cfg.get('approach_design', {}).get('bearing_rate', '—')}).", "",
+                  "| Law | k_ρ | k_β along the approach | Range PM, GM, DM | Worst bearing PM, GM, DM | O5 (lags ×1 / ×" + f"{ls:g})" + " |",
+                  "|---|---|---|---|---|---|"]
+        for name, m in ap.items():
+            b = m['bearing']; wb = m['worst_bearing']; r = m['range']; ks = [x['k_beta'] for x in b]
+            lines.append(f"| {name} | {r['k']:.2f} | {min(ks):.2f}–{max(ks):.2f} | "
+                         f"{r['pm_deg']:.0f}°, {r['gm_db']:.1f} dB, {r['dm_s']:.2f} s | "
+                         f"{wb['pm_deg']:.0f}°, {m['min_gm_db']:.1f} dB, {m['min_dm_s']:.2f} s | "
+                         f"{'yes' if m['meets_spec'] else 'no'} / {'yes' if m['lagged']['meets_spec'] else 'no'} |")
+        lines.append("")
     c = res.get('course')
     if c:
         lines += ["## Chapter 6 figures (lecture format)", "",

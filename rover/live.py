@@ -36,8 +36,8 @@ def replay(path,cfg,out):
                         'mode':tracker.mode,'speed_mps':speed,'steering_rad':steer})
     with (out/'replay.csv').open('w',newline='') as f:
         w=csv.DictWriter(f,fieldnames=list(results[0]) if results else ['seq']);w.writeheader();w.writerows(results)
-    summary={'input':str(Path(path).resolve()),'rows':len(rows),'accepted':sum(r['accepted'] for r in results),
-             'nonzero_commands':sum(r['speed_mps']>0 for r in results),'hardware_driven':False}
+    summary={'input':str(Path(path).resolve()),'rows':len(rows),'accepted':int(sum(bool(r['accepted']) for r in results)),
+             'nonzero_commands':int(sum(float(r['speed_mps'])>0 for r in results)),'hardware_driven':False}
     write_json(out/'summary.json',summary)
     return summary
 
@@ -136,8 +136,12 @@ def main():
     p.add_argument('--duration',type=float,default=60);p.add_argument('--drive',action='store_true')
     p.add_argument('--mission',choices=['follow','approach'],help='approach is for an operator-declared stationary beacon')
     p.add_argument('--desired-range',type=float,help='separation / stand-off override in m')
+    p.add_argument('--controller',choices=['lqi','place','bearing_only'],
+                   help='override the config controller (approach with approach_design: lqi = scheduled LQR, '
+                        'place = scheduled pole placement, bearing_only = constant-speed baseline)')
     a=p.parse_args();cfg=load_config(a.config)
     if a.mission:cfg['mission']=a.mission
+    if a.controller:cfg['controller']=a.controller
     if a.desired_range is not None:
         lo=cfg['clearance']+cfg['stop_margin']+3*cfg.get('range_noise_floor_rel',0.)*a.desired_range
         if not (lo < a.desired_range < cfg['range_domain'][1]):

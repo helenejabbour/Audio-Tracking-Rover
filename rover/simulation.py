@@ -86,9 +86,16 @@ class MultipathModel:
         return float(np.exp(e))
 
 
-def geometry(follower, target):
-    delta = target[:2]-follower[:2]
-    return float(np.linalg.norm(delta)), float(wrap(np.arctan2(delta[1], delta[0])-follower[2]))
+def sensor_pose(follower, offset):
+    """Pose of the horn pivot, `offset` m ahead of the rear axle (the bicycle reference point)."""
+    th = follower[2]
+    return np.array([follower[0]+offset*np.cos(th), follower[1]+offset*np.sin(th), th])
+
+
+def geometry(follower, target, offset=0.):
+    sensor = sensor_pose(follower, offset) if offset else follower
+    delta = target[:2]-sensor[:2]
+    return float(np.linalg.norm(delta)), float(wrap(np.arctan2(delta[1], delta[0])-sensor[2]))
 
 
 def pose_step(pose, speed, yaw, dt):
@@ -121,7 +128,9 @@ def run_simulation(cfg, scenario='nominal', seed=0, record=True):
     initial_r = cfg['desired_range']+spec.get('initial_range_offset', .35) + rng.uniform(-.1, .1)
     initial_beta = np.deg2rad(rng.uniform(-15, 15))
     follower = np.zeros(3)
-    target = np.array([initial_r*np.cos(initial_beta), initial_r*np.sin(initial_beta),
+    # The sensor (horn pivot) sits horn_offset_m ahead of the rear axle; ranges and the start are pivot-referenced.
+    offset = float(cfg.get('horn_offset_m', 0.))
+    target = np.array([offset+initial_r*np.cos(initial_beta), initial_r*np.sin(initial_beta),
                        np.deg2rad(rng.uniform(-5, 5))])
     vf = steer = 0.
     seq = 0; next_minus = 0.; pending = None; arrivals = []
@@ -131,11 +140,12 @@ def run_simulation(cfg, scenario='nominal', seed=0, record=True):
     period = max(period, gap+dt)
     times = np.arange(0, duration+dt/2, dt)
     for t in times:
-        rho, beta = geometry(follower, target)
+        rho, beta = geometry(follower, target, offset)
+        sensor_at = sensor_pose(follower, offset) if offset else follower
         tracker.advance(t)
         if pending is not None and t >= pending['second_at']-1e-8:
             p = pending
-            mp = multipath.gain(-1 if p['plus_first'] else 1, follower, target) if multipath else 1.
+            mp = multipath.gain(-1 if p['plus_first'] else 1, sensor_at, target) if multipath else 1.
             second = amplitude(max(rho, .01), beta, p['phi2'], sensor)*p['gain2']*mp + p['noise2']
             am, ap = (second, p['a1']) if p['plus_first'] else (p['a1'], second)
             flags = (1 if am > 0 and ap > 0 else 0) | (ORDER_BIT if p['plus_first'] else 0)
@@ -163,7 +173,7 @@ def run_simulation(cfg, scenario='nominal', seed=0, record=True):
             pending = {'t1': t, 'second_at': t+gap, 'pm': pm, 'pp': pp, 'phi2': phi2,
                        'plus_first': plus_first,
                        'a1': amplitude(max(rho, .01), beta, phi1, sensor)*gain_m *
-                             (multipath.gain(1 if plus_first else -1, follower, target) if multipath else 1.)+nm,
+                             (multipath.gain(1 if plus_first else -1, sensor_at, target) if multipath else 1.)+nm,
                        'gain2': gain_p, 'noise2': np_, 'drop': drop,
                        'extra_delay': rng.uniform(0, spec.get('extra_delay', 0.))}
             next_minus = t + period*(1+rng.uniform(-1, 1)*spec.get('jitter', 0.))
