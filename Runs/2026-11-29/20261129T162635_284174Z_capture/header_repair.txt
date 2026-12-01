@@ -1,0 +1,1 @@
+29 Nov: bins.csv header had index names (C2 line never received). Renamed to wide16 Hz names from a same-session capture; firmware tone set is compile-time (TONE_K constexpr, 16 tones 2500-6250 Hz). Data rows unchanged. Original header: bins_header_original.txt

@@ -1,5 +1,5 @@
 % PHASE E VERSION (20 Nov 2026), promoted from Matlab/archive/acoustic_pursuit_design.m.
-%   Every measured value and design knob is read from Config/phase_e.json (shared with the Python runtime, rover.phase_e).
+%   Every measured value and design knob is read from Config/measured_config.json (opt.config selects another file) (shared with the Python runtime, rover.phase_e).
 %   Changes vs the archived draft: observer replay to the pair midpoint (Td_obs = Td + Tdw/2, as the Python runtime);
 %   O5 margins with the information delay T_eff = Td_obs + Tm/2 + Ts/2 plus delay and disk margins; sensor with the
 %   measured multipath model (fast fringe = white ln-amplitude noise per capture, room bias = AR(1) bearing bias,
@@ -40,7 +40,7 @@
 
 function R = acoustic_pursuit_design(opt)
 if nargin < 1, opt = struct(); end
-P = user_settings();
+P = user_settings(getopt(opt, 'config', ''));
 if isfield(opt,'P'), fn = fieldnames(opt.P); for i = 1:numel(fn), P.(fn{i}) = opt.P.(fn{i}); end, end
 P.out_dir = getopt(opt, 'out_dir', default_out_dir());
 if ~exist(P.out_dir, 'dir'), mkdir(P.out_dir); end
@@ -370,17 +370,22 @@ end
 if getopt(opt,'course_plots',true)
     R.course = course_plots(P);                                    % Ch. 6 figures c1..c5 (LQR, root locus, LQI, LQE, LQG)
 end
+if getopt(opt,'design_figures',true)
+    R.figs = design_figures(P);                                    % figures 1, 2, 3, 7 (as rover.phase_e)
+end
 end
 
 %% =====================================================================================================================
 %% USER SETTINGS  -- every hard-coded number of the design lives here
 %% =====================================================================================================================
-function P = user_settings()
+function P = user_settings(cfgfile)
 % Phase E: every measured value comes from Config/phase_e.json (shared with the Python runtime and rover.phase_e); the design
 % knobs are the same keys (lqr_q/lqr_r, range_poles/bearing_poles, observer_qw). Values not in the JSON are commented.
 root = fileparts(fileparts(mfilename('fullpath')));
-P.config = fullfile(root, 'Config', 'phase_e.json');
-c = jsondecode(fileread(P.config));
+if nargin < 1 || isempty(cfgfile), cfgfile = fullfile(root, 'Config', 'measured_config.json'); end   % 28 Nov measured values
+P.config = cfgfile;
+c = jsondecode(fileread(P.config));  P.cfg = c;                     % raw config, used by design_figures()
+P.ell = 0;  if isfield(c, 'horn_offset_m'), P.ell = c.horn_offset_m; end   % horn pivot ahead of the rear axle [m]
 % ---- (A) MEASURED / PLATFORM VALUES (vehicle values are PROVISIONAL until Phase D) ------------------------------------
 P.v0 = c.nominal_speed;  P.d = c.desired_range;                    % target speed [m/s], desired separation d* [m]
 P.L = c.wheelbase;  P.ds_max = d2r_(c.max_steer_deg);              % wheelbase [m], steering limit [rad]           (provisional)
@@ -439,7 +444,7 @@ A = [0 0 0; 0 0 a; 0 0 0];  B = [-1 0; 0 -1; 0 -1];  E = [1 0; 0 0; 0 1];  C = [
 Q = diag(P.Qd);  R0 = diag(P.Rd);                 % [e beta eps int(e)], [dv w]  (same weights as the runtime LQI)
 sysr = ss(A, B, [1 0 0], zeros(1,2));              % lqi integrates the range-error output
 Aa = [A zeros(3,1); -[1 0 0] 0];  Ba = [B; 0 0];   % z' = r - y = -e (lqi convention; z = -int(e))
-col = {[42 120 214]/255, [235 104 52]/255, [27 175 122]/255};  ink = [.32 .32 .31];  grey = [.6 .6 .58];
+col = num2cell(lines(3), 2);  ink = [0 0 0];  grey = [.5 .5 .5];   % MATLAB default colour order
 dvmax = P.v_max - P.v0;  wmax = P.v0*tan(P.ds_max)/P.L;
 t = (0:0.02:40)';  x0 = [0.3; d2r_(15); 0; 0];
 hdr('C. Chapter 6 results (LQR / LQI / LQE / LQG), continuous-time design model');
@@ -450,7 +455,7 @@ fprintf('  closed-loop poles: %s\n', mat2str(round(ecl.'*1e3)/1e3));
 
 % ---- C1: effect of R (aggressive / design / conservative) -------------------------------------------------------
 sc = [0.1 1 10];  lab = {'R x 0.1 (aggressive)', 'R (design)', 'R x 10 (conservative)'};
-f = figure('Visible','off', 'Color',[252 252 251]/255, 'Position',[100 100 980 520]);
+f = figure('Visible','off', 'Color','w', 'Position',[100 100 980 520]);
 tl = tiledlayout(f, 2, 2, 'TileSpacing','compact');
 ax = gobjects(4,1); for k = 1:4, ax(k) = nexttile(tl); hold(ax(k),'on'); grid(ax(k),'on'); box(ax(k),'off'); end
 fprintf('  C1 effect of R (lecture slides 18-21):\n');
@@ -474,7 +479,7 @@ for i = 1:numel(rho)
     Ki = lqi(sysr, Q, rho(i)*R0);  Acl = Aa - Ba*Ki;
     PR(:,i) = eig(Acl([1 4],[1 4]));  PB(:,i) = eig(Acl([2 3],[2 3]));       % decoupled range / bearing blocks
 end
-f = figure('Visible','off', 'Color',[252 252 251]/255, 'Position',[100 100 820 420]);  hold on; grid on; box off;
+f = figure('Visible','off', 'Color','w', 'Position',[100 100 820 420]);  hold on; grid on; box off;
 plot(real(PR(:)), imag(PR(:)), '.', 'Color', col{1}, 'MarkerSize', 8);  plot(real(PB(:)), imag(PB(:)), '.', 'Color', col{2}, 'MarkerSize', 8);
 Kd = lqi(sysr, Q, R0);  pd = eig(Aa - Ba*Kd);
 plot(real(pd), imag(pd), 'kd', 'MarkerFaceColor', 'w', 'MarkerSize', 8, 'LineWidth', 1.5);
@@ -496,7 +501,7 @@ XI = lsim(ss(Aa - Ba*K, [E(:,1); 0], eye(4), 0), w, t);           UI = -XI*K.';
 ess = dvt/K3(1,1)*(-1);                                           % steady state of e' = dvt + K3(1,1) e (K3(1,1) < 0 with B = -1)
 fprintf('  C3 LQR K = %s: steady range error under dv_t = %.2f m/s: %.3f m (analytic dv_t/|k_e| = %.3f m); LQI: %.1e m\n', ...
         mat2str(round(K3*1e3)/1e3), dvt, X3(end,1), abs(ess), XI(end,1));
-f = figure('Visible','off', 'Color',[252 252 251]/255, 'Position',[100 100 980 340]);
+f = figure('Visible','off', 'Color','w', 'Position',[100 100 980 340]);
 tl = tiledlayout(f, 1, 2, 'TileSpacing','compact');
 nexttile(tl); hold on; grid on; box off;
 plot(t, X3(:,1), 'Color', col{2}, 'LineWidth', 1.8);  plot(t, XI(:,1), 'Color', col{1}, 'LineWidth', 1.8);
@@ -537,7 +542,7 @@ for i = 1:numel(vsw)
 end
 [~, iopt] = min(ER(:,3));  CPv = vsw(iopt);
 fprintf('    RMS-optimal V scale for this target (eps): %.3g x the measured noise (W = observer_qw assumes faster manoeuvres)\n', CPv);
-f = figure('Visible','off', 'Color',[252 252 251]/255, 'Position',[100 100 1000 780]);
+f = figure('Visible','off', 'Color','w', 'Position',[100 100 1000 780]);
 tl = tiledlayout(f, 4, 1, 'TileSpacing','compact');  names = {'\delta\rho [m]', '\beta [deg]', '\epsilon [deg] (hidden)'};
 for r = 1:3
     nexttile(tl); hold on; grid on; box off;  s = 1;  if r > 1, s = 180/pi; end
@@ -576,7 +581,7 @@ for k = 1:numel(tt)
         xh = PhiO*xh + GoB*u;  Pk = PhiO*Pk*PhiO.' + W*dt;
     end
 end
-f = figure('Visible','off', 'Color',[252 252 251]/255, 'Position',[100 100 980 560]);
+f = figure('Visible','off', 'Color','w', 'Position',[100 100 980 560]);
 tl = tiledlayout(f, 3, 1, 'TileSpacing','compact');
 for r = 1:2
     axr = nexttile(tl); hold on; grid on; box off;  s = 1;  if r > 1, s = 180/pi; end
@@ -612,8 +617,8 @@ end
 
 function plot_S1(S1fig, P)
 % Linear (LTI design model) vs nonlinear plant under the same discrete state feedback, three offset sizes.
-cols = {[42 120 214]/255, [235 104 52]/255, [27 175 122]/255};
-f = figure('Visible','off', 'Color',[252 252 251]/255, 'Position',[100 100 900 330]);
+cols = num2cell(lines(3), 2);
+f = figure('Visible','off', 'Color','w', 'Position',[100 100 900 330]);
 t = (1:size(S1fig{1,2},2))*P.Ts;
 for k = 1:2
     subplot(1,2,k); hold on; grid on; box off;
@@ -648,15 +653,15 @@ fprintf('  noise-free: Simulink vs reference simulation: max |range diff| %.4f m
 yss = mean(sim_noisy.X(sim_noisy.t > T-10, 1)) - P.d;  brms = r2d_(sqrt(mean(sim_noisy.X(sim_noisy.t > T-10, 2).^2)));
 fprintf('  with measured noise + horn12-target multipath: last-10-s range error %+.3f m, bearing RMS %.1f deg\n', yss, brms);
 res.noisy_range_error_m = yss;  res.noisy_bearing_rms_deg = brms;
-cols = {[42 120 214]/255, [235 104 52]/255, [27 175 122]/255};
-f = figure('Visible','off', 'Color',[252 252 251]/255, 'Position',[100 100 900 380]);
+cols = num2cell(lines(3), 2);
+f = figure('Visible','off', 'Color','w', 'Position',[100 100 900 380]);
 tl = tiledlayout(f, 1, 2, 'TileSpacing','compact');
 for k = 1:2
     nexttile(tl); hold on; grid on; box off;  sc = 1;  if k == 2, sc = 180/pi; end
     plot(ref.t, sc*ref.X(k,:), '-', 'Color', cols{1}, 'LineWidth', 2.2);
     plot(sim_noise_free.t, sc*sim_noise_free.X(:,k), '--', 'Color', cols{2}, 'LineWidth', 1.6);
     plot(sim_noisy.t, sc*sim_noisy.X(:,k), '-', 'Color', cols{3}, 'LineWidth', 1.0);
-    if k == 1, yline(P.d, ':', 'Color', [.54 .54 .52]); ylabel('true range [m]'); else, ylabel('true bearing [deg]'); end
+    if k == 1, yline(P.d, ':', 'Color', [.5 .5 .5]); ylabel('true range [m]'); else, ylabel('true bearing [deg]'); end
     xlabel('t [s]');
 end
 lg = legend({'script reference (noise-free)', 'Simulink (noise-free)', 'Simulink, measured noise + horn12-target multipath'}, 'Orientation','horizontal', 'Box','off');
@@ -1019,4 +1024,203 @@ figure;
 subplot(3,1,1); plot(out.t, out.X(1,:), out.t, out.XH(1,:)+P.d, '--', out.meas(1,:), out.meas(2,:), '.'); ylabel('range [m]'); legend('true','estimate','raw');
 subplot(3,1,2); plot(out.t, r2d_(out.X(2,:)), out.t, r2d_(out.XH(2,:)), '--'); ylabel('bearing [deg]');
 subplot(3,1,3); plot(out.t(1:end-1), out.U(1,:), out.t(1:end-1), out.U(2,:)); ylabel('v_f [m/s], \omega_f [rad/s]'); xlabel('t [s]');
+end
+
+%% =====================================================================================================================
+%% DESIGN FIGURES 1, 2, 3, 7  (MATLAB port of rover.phase_e: same model, delay and margin definitions)
+%% =====================================================================================================================
+function FG = design_figures(P)
+% Figures of the design analysis with the configured (measured) values, computed as rover.phase_e does so the numbers agree:
+%   fig1_structure  smallest Gramian eigenvalues vs v0: controllability / observability around the operating point
+%   fig2_bandwidth  delay and disk margins vs crossover (pole-placement sweep), with the LQI design points
+%   fig3_poles      closed-loop poles of the LQI and pole-placement designs and the Kalman observer error poles
+%   fig7_approach   Tier 1 approach on the LTV model: bearing phase and delay margins along the approach (O5)
+% The model includes the horn offset (B22 = -(1 + l/d*)); T_eff uses the unrounded measured timing (sections 1-5 round
+% Tm, Tdw and Td to multiples of Ts, so their T_eff is slightly larger).
+c = P.cfg;  d = c.desired_range;  v0 = c.nominal_speed;  dt = c.dt;  ell = P.ell;
+Teff = c.transport_delay + c.pair_gap/2 + c.measurement_period/2 + dt/2;
+hdr(sprintf('D. Design figures 1, 2, 3, 7 (T_eff = %.3f s from the measured timing, horn offset %.2f m)', Teff, ell));
+FG = struct('T_eff', Teff);
+
+% ---- fig 1: structure vs operating point ------------------------------------------------------------------------
+v0s = linspace(0, 0.35, 36);  G = zeros(numel(v0s), 4);
+for i = 1:numel(v0s), G(i,:) = gram_min(c, v0s(i), ell); end
+g0 = gram_min(c, v0, ell);
+FG.structure = struct('wc_min', g0(1), 'wo_min', g0(2), 'rank_ctrb', g0(3), 'rank_obsv', g0(4));
+fprintf('  fig 1: at v0 = %.2f m/s ranks %d / %d, lambda_min(Wc) = %.3f, lambda_min(Wo) = %.3f; at v0 = 0 ranks %d / %d\n', ...
+        v0, g0(3), g0(4), g0(1), g0(2), G(1,3), G(1,4));
+f = figure('Visible','off', 'Color','w', 'Position',[100 100 760 400]);
+semilogy(v0s(2:end), G(2:end,2), 'LineWidth', 1.8);  hold on;  semilogy(v0s(2:end), G(2:end,1), 'LineWidth', 1.8);  grid on;
+xline(v0, '--', sprintf('operating point v_0 = %.2f m/s', v0), 'LabelVerticalAlignment','bottom', 'HandleVisibility','off');
+xlabel(sprintf('follower = target speed v_0 [m/s]   (d^* = %.2g m)', d));
+ylabel({'smallest Gramian eigenvalue', '(tolerance-scaled, 6 s horizon)'});
+legend('observability  \lambda_{min}(W_o)', 'controllability  \lambda_{min}(W_c)', 'Location','southeast');
+title('1  Structure: the relative heading \epsilon is weakly observable at walking speed');
+exportgraphics(f, fullfile(P.out_dir, 'fig1_structure.png'), 'Resolution', 200);  close(f);
+
+% ---- fig 2: bandwidth vs margins --------------------------------------------------------------------------------
+wns = round(0.1:0.05:0.7, 3);  Mr = zeros(numel(wns), 3);  Mb = Mr;
+for i = 1:numel(wns)
+    m = loop_marg(place_K(c, [-wns(i) -1.5*wns(i)], [-wns(i) -1.4*wns(i)], ell), c, Teff, ell);
+    Mr(i,:) = m(1,[1 3 4]);  Mb(i,:) = m(2,[1 3 4]);
+end
+[Kl, Ad, Bd] = lqi_K(c, ell);  ml = loop_marg(Kl, c, Teff, ell);
+Kp = place_K(c, c.range_poles(:).', c.bearing_poles(:).', ell);  mp = loop_marg(Kp, c, Teff, ell);
+FG.margins_lqi = ml;  FG.margins_place = mp;     % rows range / bearing; columns wc [rad/s], PM [deg], delay margin [s], disk alpha
+fprintf('  fig 2: LQI        range: wc %.2f rad/s, PM %.1f deg, delay margin %.2f s, disk %.2f | bearing: wc %.2f, PM %.1f, DM %.2f s, disk %.2f\n', ml(1,:), ml(2,:));
+fprintf('         placement  range: wc %.2f rad/s, PM %.1f deg, delay margin %.2f s, disk %.2f | bearing: wc %.2f, PM %.1f, DM %.2f s, disk %.2f\n', mp(1,:), mp(2,:));
+f = figure('Visible','off', 'Color','w', 'Position',[100 100 1000 400]);
+tl = tiledlayout(f, 1, 2, 'TileSpacing','compact');  co = lines(2);  ax = gobjects(2,1);
+for k = 1:2
+    ax(k) = nexttile(tl);  hold(ax(k),'on');  grid(ax(k),'on');
+    h1 = plot(ax(k), Mr(:,1), Mr(:,k+1), '-o', 'Color', co(1,:), 'LineWidth', 1.6, 'MarkerSize', 4);
+    h2 = plot(ax(k), Mb(:,1), Mb(:,k+1), '-o', 'Color', co(2,:), 'LineWidth', 1.6, 'MarkerSize', 4);
+    h3 = plot(ax(k), ml(1,1), ml(1,k+2), 'kd', 'MarkerFaceColor', co(1,:), 'MarkerSize', 9);
+    h4 = plot(ax(k), ml(2,1), ml(2,k+2), 'kd', 'MarkerFaceColor', co(2,:), 'MarkerSize', 9);
+    xlabel(ax(k), 'gain-crossover frequency \omega_c [rad/s]');  xlim(ax(k), [0 1.8]);
+end
+yline(ax(1), Teff, '--', sprintf('requirement: +T_{eff} = %.2f s', Teff), 'LabelHorizontalAlignment','left', 'HandleVisibility','off');  ylim(ax(1), [0 Inf]);
+yline(ax(2), 0.5, '--', 'requirement: \alpha \geq 0.5 (\pm4.4 dB, \pm28^\circ)', 'LabelHorizontalAlignment','left', 'HandleVisibility','off');  ylim(ax(2), [0 Inf]);
+ylabel(ax(1), 'delay margin beyond T_{eff} [s]');  ylabel(ax(2), 'disk margin \alpha (balanced)');
+legend(ax(1), [h1 h2 h3 h4], {'range loop (pole-placement sweep)', 'bearing loop (pole-placement sweep)', ...
+       'LQI design, range', 'LQI design, bearing'}, 'Location','northeast');
+title(tl, sprintf('2  Bandwidth: with T_{eff} = %.2f s of information delay, crossover must stay below \\approx 0.8 rad/s', Teff), ...
+      'FontSize', 11, 'FontWeight', 'bold');
+exportgraphics(f, fullfile(P.out_dir, 'fig2_bandwidth.png'), 'Resolution', 200);  close(f);
+
+% ---- fig 3: poles, controller vs observer -----------------------------------------------------------------------
+sl = log(eig(Ad - Bd*Kl))/dt;  sp = log(eig(Ad - Bd*Kp))/dt;  [so, zo] = obs_poles(c, ell);
+FG.poles = struct('lqi', sl, 'place', sp, 'observer', so, 'observer_abs_z', abs(zo));
+fprintf('  fig 3: LQI poles %s 1/s; placement %s; observer %s (|z| per Tm %s)\n', mat2str(sort(real(sl)).', 3), ...
+        mat2str(sort(real(sp)).', 3), mat2str(so.', 3), mat2str(sort(abs(zo)).', 3));
+f = figure('Visible','off', 'Color','w', 'Position',[100 100 760 420]);  hold on;  grid on;
+plot(real(sl), imag(sl), 'x', 'MarkerSize', 11, 'LineWidth', 2);
+plot(real(sp), imag(sp), '+', 'MarkerSize', 11, 'LineWidth', 2);
+plot(real(so), imag(so), 'o', 'MarkerSize', 8, 'LineWidth', 1.8);
+xline(0, 'k-', 'HandleVisibility','off');
+[~, k] = max(real(so) + 1e-6*imag(so));
+text(real(so(k)) - 0.02, imag(so(k)) + 0.1, {'heading / target-turn-rate estimate:', 'limited by a = v_0/d^*, not by tuning'}, ...
+     'HorizontalAlignment','right', 'FontSize', 9);
+xlim([1.25*min([real(so); real(sl); real(sp)]) 0.05]);
+xlabel('Re(s) [1/s]');  ylabel('Im(s) [rad/s]');
+legend('LQI controller', 'pole-placement controller', 'observer error (Kalman at T_m)', 'Location','northeast');
+title('3  Poles: range/bearing estimates are fast, the heading estimate is not');
+exportgraphics(f, fullfile(P.out_dir, 'fig3_poles.png'), 'Resolution', 200);  close(f);
+
+% ---- fig 7: Tier 1 approach on the LTV model (beta' = a(t) beta - g(t) w, a = v/rho, g = 1 + l/rho) -----------------
+lr = c.approach_design.range_rate;  lb = c.approach_design.bearing_rate;  gg = @(r) 1 + ell./r;
+names = {sprintf('legacy fixed (%.1f / %.1f)', c.approach_range_gain, c.approach_bearing_gain), ...
+         sprintf('pole placement, \\lambda_\\beta = %.2f', lb), sprintf('scheduled LQR, \\lambda_\\beta = %.2f', lb)};
+kr = [c.approach_range_gain, lr, lr];
+kb = {@(a, r) c.approach_bearing_gain + 0*a, @(a, r) (a + lb)./gg(r), @(a, r) (a + sqrt(a.^2 + gg(r).^2*lb^2))./gg(r)};
+f = figure('Visible','off', 'Color','w', 'Position',[100 100 1000 400]);
+tl = tiledlayout(f, 1, 2, 'TileSpacing','compact');  ax1 = nexttile(tl);  hold on;  grid on;  ax2 = nexttile(tl);  hold on;  grid on;
+co = lines(2);  hl = gobjects(2,1);
+for k = 1:3                                     % all three laws are logged; the figure shows the two scheduled designs
+    M = approach_marg(c, kr(k), kb{k}, Teff, 1, ell);  M15 = approach_marg(c, kr(k), kb{k}, Teff, 1.5, ell);
+    if k > 1
+        hl(k-1) = plot(ax1, M.rho, M.pm, 'Color', co(k-1,:), 'LineWidth', 1.8);
+        plot(ax2, M.rho, M.dm, 'Color', co(k-1,:), 'LineWidth', 1.8);
+    end
+    FG.approach(k) = struct('name', names{k}, 'range', M.range, 'worst_pm', M.worst_pm, 'worst_rho', M.worst_rho, ...
+                            'min_gm', M.min_gm, 'min_dm', M.min_dm, 'o5', M.meets && M15.meets);
+    fprintf('  fig 7: %-36s range PM %.0f deg, GM %.1f dB, DM %.2f s | worst bearing PM %.1f deg at rho %.2f m, min GM %.1f dB, min DM %.2f s | O5 (lags x1 / x1.5) %s / %s\n', ...
+            strrep(names{k}, '\', ''), M.range(1), M.range(4), M.range(3), M.worst_pm, M.worst_rho, M.min_gm, M.min_dm, tf_(M.meets), tf_(M15.meets));
+end
+yline(ax1, 45, '--', 'O5: PM \geq 45^\circ', 'HandleVisibility','off');  ylim(ax1, [40 70]);
+yline(ax2, Teff, '--', sprintf('\\geq T_{eff} = %.2f s', Teff), 'HandleVisibility','off');
+xlabel(ax1, 'range along the approach \rho [m]');  ylabel(ax1, 'bearing phase margin [deg]');
+xlabel(ax2, 'range along the approach \rho [m]');  ylabel(ax2, 'bearing delay margin beyond T_{eff} [s]');
+legend(ax1, hl, names(2:3), 'Location','northeast');
+title(ax1, '7a  PM along the approach (O5 dashed)');  title(ax2, '7b  delay margin (\geq T_{eff} dashed)');
+exportgraphics(f, fullfile(P.out_dir, 'fig7_approach.png'), 'Resolution', 200);  close(f);
+lbs = 0.20:0.01:1.20;  okb = false(size(lbs));
+for i = 1:numel(lbs)
+    kbi = @(a, r) (a + sqrt(a.^2 + gg(r).^2*lbs(i)^2))./gg(r);
+    okb(i) = approach_marg(c, lr, kbi, Teff, 1, ell).meets && approach_marg(c, lr, kbi, Teff, 1.5, ell).meets;
+end
+FG.design_rule_bearing_rate = max([lbs(okb) NaN]);
+fprintf('  design rule: largest LQR bearing rate meeting O5 along the approach (lags x1 and x1.5) = %.2f (config %.2f)\n', ...
+        FG.design_rule_bearing_rate, lb);
+end
+
+function [A, B, E, C] = lin_model(v, d, ell)                        % linear model with the horn offset (rover.model.linear_model)
+A = [0 0 0; 0 0 v/d; 0 0 0];  B = [-1 0; 0 -(1 + ell/d); 0 -1];  E = [1 0; 0 0; 0 1];  C = [1 0 0; 0 1 0];
+end
+
+function [Aa, Ba] = aug_model(c, ell)                               % augmented with z' = d_rho
+[A, B] = lin_model(c.nominal_speed, c.desired_range, ell);
+Aa = [A zeros(3,1); 1 0 0 0];  Ba = [B; 0 0];
+end
+
+function g = gram_min(c, v, ell)                                    % [lambda_min(Wc) lambda_min(Wo) rank ctrb rank obsv]
+[A, B, ~, C] = lin_model(v, c.desired_range, ell);
+Sx = diag([0.15 d2r_(10) d2r_(20)]);  Su = diag([0.1 0.3]);
+Sy = diag([c.range_noise_floor_rel*c.desired_range, d2r_(c.bearing_noise_floor_deg)]);
+As = Sx\(A*Sx);  Bs = Sx\(B*Su);  Cs = Sy\(C*Sx);
+T = 6;  n = 400;  Wc = zeros(3);  Wo = zeros(3);
+for t = linspace(0, T, n), F = expm(As*t);  Wc = Wc + F*(Bs*Bs')*F';  Wo = Wo + F'*(Cs'*Cs)*F; end
+Wc = Wc*T/n;  Wo = Wo*T/n;
+g = [min(eig((Wc+Wc')/2)), min(eig((Wo+Wo')/2)), rank([B A*B A*A*B]), rank([C; C*A; C*A*A])];
+end
+
+function [K, Ad, Bd] = lqi_K(c, ell)                                % discrete LQI, ZOH at Ts (rover.model.design 'lqi')
+[Aa, Ba] = aug_model(c, ell);  [Ad, Bd] = zoh_mat(Aa, Ba, c.dt);
+K = dlqr(Ad, Bd, diag(c.lqr_q), diag(c.lqr_r));
+end
+
+function K = place_K(c, pr, pb, ell)                                % channel-wise discrete pole placement (rover.model.design 'place')
+[Aa, Ba] = aug_model(c, ell);  [Ad, Bd] = zoh_mat(Aa, Ba, c.dt);  K = zeros(2, 4);
+K(1,[1 4]) = place(Ad([1 4],[1 4]), Bd([1 4],1), exp(pr(:)*c.dt));
+K(2,[2 3]) = place(Ad([2 3],[2 3]), Bd([2 3],2), exp(pb(:)*c.dt));
+end
+
+function M = loop_marg(K, c, T, ell)
+% Loop-at-a-time margins at the plant input: state feedback, first-order actuator lag, pure delay T (rover.phase_e.loop_margins).
+[Aa, Ba] = aug_model(c, ell);  w = logspace(-3, 1.5, 8000);  tau = [c.tau_speed c.tau_steer];  M = nan(2, 4);
+for ch = 1:2
+    L = zeros(size(w));
+    for i = 1:numel(w)
+        L(i) = K(ch,:)*((1j*w(i)*eye(4) - Aa)\Ba(:,ch)) / (1j*w(i)*tau(ch) + 1) * exp(-1j*w(i)*T);
+    end
+    ic = find(diff(sign(abs(L) - 1)));
+    if isempty(ic), continue; end
+    i = ic(end);  wc = w(i);  pm = mod(180 + angle(L(i))*180/pi + 180, 360) - 180;
+    M(ch,:) = [wc, pm, d2r_(pm)/wc, 1/max(abs((1 - L)./(2*(1 + L))))];
+end
+end
+
+function [s, z] = obs_poles(c, ell)                                 % 5-state Kalman observer at Tm (rover.phase_e.design_observer)
+[A, ~, E, C] = lin_model(c.nominal_speed, c.desired_range, ell);
+Ao = [A E; zeros(2,5)];  Co = [C zeros(2,2)];  Tm = c.measurement_period;
+Phim = expm(Ao*Tm);  Qm = diag(c.observer_qw)*Tm;
+Rm = diag([(c.range_noise_floor_rel*c.desired_range)^2, d2r_(c.bearing_noise_floor_deg)^2]);
+Pp = dare(Phim', Co', Qm, Rm);  L = Pp*Co'/(Co*Pp*Co' + Rm);
+z = eig(Phim*(eye(5) - L*Co));  s = log(z)/Tm;
+end
+
+function M = approach_marg(c, kr, kb, T, lagscale, ell)
+% Margins of a Tier 1 approach law frozen along the fastest approach v = min(v_max, k_rho (rho - 1)), from the 1.0 m stand-off
+% to the 1.75 m start + 0.1 m (rover.phase_e.approach_margins). Range L = k_rho e^{-sT}/(s(tau_v s + 1));
+% bearing L = g k_beta e^{-sT}/((s - a)(tau_w s + 1)), one open-loop RHP pole at a = v/rho.
+w = logspace(-3, 1.5, 8000);  tv = c.tau_speed*lagscale;  tw = c.tau_steer*lagscale;
+[pm, wc, dm, gm] = marg_(w, kr./(w.*hypot(1, w*tv)), -w*T - pi/2 - atan(w*tv));
+M.range = [pm wc dm gm];
+M.rho = linspace(1.0, 1.75 + 0.1, 60);  M.a = min(c.max_speed, kr*(M.rho - 1.0))./M.rho;
+M.pm = nan(size(M.rho));  M.dm = M.pm;  M.gm = M.pm;
+for i = 1:numel(M.rho)
+    g = 1 + ell/M.rho(i);  k = kb(M.a(i), M.rho(i));
+    [M.pm(i), ~, M.dm(i), M.gm(i)] = marg_(w, g*k./(hypot(w, M.a(i)).*hypot(1, w*tw)), ...
+                                          -w*T - (pi - atan2(w, M.a(i))) - atan(w*tw));
+end
+M.meets = pm >= 45 && gm >= 6 && dm >= T && all(M.pm >= 45 & M.gm >= 6 & M.dm >= T);
+[M.worst_pm, iw] = min(M.pm);  M.worst_rho = M.rho(iw);  M.min_gm = min(M.gm);  M.min_dm = min(M.dm);
+end
+
+function [pm, wc, dm, gm] = marg_(w, mag, ph)                       % PM, crossover, delay margin, upper GM (rover.phase_e._margins)
+i = find(diff(sign(mag - 1)));
+if isempty(i), pm = NaN;  wc = NaN;  dm = NaN;  gm = NaN;  return; end
+i = i(end);  pm = 180 + ph(i)*180/pi;  wc = w(i);  dm = d2r_(pm)/wc;
+j = find(diff(sign(ph + pi)));  j = j(j > i);
+if isempty(j), gm = Inf; else, gm = 20*log10(1/mag(j(1))); end
 end

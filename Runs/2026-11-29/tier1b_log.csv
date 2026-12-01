@@ -1,0 +1,6 @@
+run,controller,start_rho_m,start_beta_deg,run_folder,stop_latched_within_60s,final_range_m,contact,success_10cm,within_20cm,time_to_stop_s,nose_direction,battery_leds,video_file,notes,rho_hat_at_stop_m
+1,lqi,1.75,0,20261129T165757_144763Z_live,yes,0.90,no,yes,yes,58.1,not recorded,,,"gate (step 12 holdout rms_deg): 19.2 (bias +3.7, max 37.2, n 5) -> predicted 2-3/5; range fit K 71.05 n 0.51, ln err fails at 1.5 m (-0.25) and 1.75 m (+0.21), disclosed; secondary prediction: if the 1.5 m hotspot drives failures, failed runs stop at 1.4-1.6 m or end below 0.9 m; odometry scale 0.93; on the 0.90 boundary; 96 of 118 pairs rejected (46 outside_range_calibration, 40 outside_angular_calibration)",1.12
+2,lqi,1.75,0,20261129T171251_305581Z_live,yes,0.97,no,yes,yes,55.4,not recorded,,,"after 4 non-starts (170252, 171012, 171031, 171235; Unused_Data); 100 of 118 pairs rejected (75 outside_range_calibration)",0.76
+3,lqi,1.75,0,20261129T171509_763644Z_live,yes,0.94,no,yes,yes,14.0,not recorded,,,,0.94
+4,lqi,1.75,0,20261129T171709_447443Z_live,yes,0.78,no,no,no,12.8,not recorded,,,"overshoot (secondary prediction, below-0.9 m branch); 3 pauses",1.00
+5,lqi,1.75,0,20261129T171913_859742Z_live,yes,0.99,no,yes,yes,15.7,not recorded,,,,1.17

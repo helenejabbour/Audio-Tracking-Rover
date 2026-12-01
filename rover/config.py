@@ -127,8 +127,7 @@ def create_run(label, config, root=None):
     path.mkdir(parents=True, exist_ok=False)
     (path / 'config.json').write_text(json.dumps(config, indent=2), encoding='utf-8')
     hashes = {}
-    # The test suite lives in Local/Tests (gitignored); hash it from there when Tests/ is absent.
-    for directory in ('rover', 'Tests', 'Local/Tests', 'Config', 'firmware/esp32_acoustic_v2', 'Matlab'):
+    for directory in ('rover', 'Tests', 'Config', 'firmware/esp32_acoustic_v2', 'Matlab'):
         for p in (ROOT / directory).rglob('*'):
             if p.is_file() and p.suffix in ('.py', '.json', '.ino', '.m') and '__pycache__' not in str(p):
                 relative=p.relative_to(ROOT)

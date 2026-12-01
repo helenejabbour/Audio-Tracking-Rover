@@ -1,0 +1,912 @@
+Phase E MATLAB design, config C:\Users\Admin\Projects\Audio-Tracking-Rover\Config\measured_config.json, output C:\Users\Admin\Projects\Audio-Tracking-Rover\Runs\2026-11-30\20261130T062859_matlab_phase_e
+
+===== 1. System identification =====
+  Design model: LTI, continuous-time, n = 3 states, m = 2 controlled inputs, q = 2 outputs, 2 disturbance inputs.
+  => MIMO (2 x 2). It is also sampled-data (control Ts = 0.05 s, measurements every Tm = 0.50 s) and delayed (Td = 0.05 s,
+     pair gap Tdw = 0.40 s, replay to the pair midpoint Td_obs = 0.25 s, information delay T_eff = 0.53 s).
+  Poles of A: 0 0 0   -> all at the origin: for a > 0, the nontrivial nilpotent Jordan block makes the free response UNSTABLE.
+  Classification: the plant is NONLINEAR (Eq. nl); the design model is its linearization about straight-line pursuit: LTI at fixed v0
+    (valid for small d_rho, beta, eps: see S1), dynamic (integrators), causal, deterministic. If v0 varies, A(t) is time-varying: see 2b.
+    Hybrid structure: continuous plant, discrete controller / observer (Ts), intermittent measurements (Tm), causal delay Td (handled by the
+    exact replay Phi(Td), so the design model stays finite-dimensional).
+  Transfer matrix G(s) = C(sI-A)^-1 B = diag( -1/s , -(s+a)/s^2 ),  a = 0.129   (check vs numeric: 0.0e+00)
+  => the 2x2 MIMO plant is input-output DECOUPLED: range loop (dv_f -> d_rho, SISO) and bearing loop (w_f -> beta, SISO,
+     with eps as a hidden state and a zero at s = -a). A block-diagonal gain therefore gives two SISO designs.
+
+===== 2. Structural analysis: Kalman rank tests, Kalman canonical form =====
+
+  (i) plant, nominal a
+    n = 3, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 3, rank(obsv) = 3 -> controllable: yes, observable: yes
+    At lambda = +0: rank[lI-A, B] = 3 (controllable mode), rank[lI-A; C] = 3 (observable mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 3, eig = [0 0 0]
+    stabilizable: yes   detectable: yes
+
+  (ii) degenerate case v0 -> 0 (a = 0): shows what hidden parts look like
+    n = 3, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 2, rank(obsv) = 2 -> controllable: no, observable: no
+    At lambda = +0: rank[lI-A, B] = 2 (UNCONTROLLABLE mode), rank[lI-A; C] = 2 (UNOBSERVABLE mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 2, eig = [0 0]
+      uncontrollable & unobservable (nc,no)    dim 1, eig = 0
+    stabilizable: no (marginal modes present)   detectable: no (marginal modes present)
+
+  (iii) plant + constant target-disturbance states [dv_t; w_t]
+    n = 5, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 3, rank(obsv) = 5 -> controllable: no, observable: yes
+    At lambda = +0: rank[lI-A, B] = 3 (UNCONTROLLABLE mode), rank[lI-A; C] = 5 (observable mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 3, eig = [0 0 0]
+      uncontrollable & observable (nc,o)       dim 2, eig = [0 0]
+    stabilizable: no (marginal modes present)   detectable: yes
+
+  HOW EACH PART IS TREATED
+   - plant (i): fully controllable and observable -> no hidden modes: state feedback can place all poles, an observer can
+     estimate all states (eps is not measured but is observable through beta', the disturbances through rho').
+   - case (ii): the uncontrollable/unobservable parts are marginal (eigenvalue 0): NOT stabilizable/detectable.
+     Meaning: if the rovers stop (v0 = 0) the heading eps can no longer be inferred nor corrected: keep v0 > 0.
+   - case (iii): the 2 disturbance states are UNCONTROLLABLE by u (by nature) but OBSERVABLE. They are marginal (constant),
+     so they cannot be stabilized, and need not be: they are ESTIMATED by the observer and REJECTED by integral action
+     (internal-model principle). Without them in the observer, a constant dv_t biases the estimate and the integrator.
+
+===== S2. Conditioning of the Gramians vs a = v0/d*  (finite horizon, tolerance-scaled coordinates) =====
+  a =  0.00  rank(ctrb) 2  rank(obsv) 2   cond(Wc) 2.5e+18   cond(Wo) Inf
+  a =  0.05  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 1.3e+03   cond(Wo) 4.0e+01
+  a =  0.13  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 4.0e+02   cond(Wo) 1.4e+01
+  a =  0.25  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 2.6e+02   cond(Wo) 1.9e+01
+  a =  0.50  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 2.8e+02   cond(Wo) 5.4e+01
+  a =  1.00  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 4.9e+02   cond(Wo) 2.0e+02
+  a =  2.50  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 1.8e+03   cond(Wo) 1.2e+03
+
+===== 2b. Non-unique state models, analytic trajectories (LTI and LTV), state transition matrices =====
+  Bearing channel G(s) = -(s + a)/s^2, a = 0.129 (numeric check 2.5e-15). x -> T x gives (T A T^-1, T B, C T^-1): same G(s), different state model.
+   original [beta; eps]   A = [0 0.129;0 0]              B = [-1;-1]        C = [1 0]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 0.0e+00
+   controller canonical   A = [0 1;0 0]                  B = [0;1]          C = [-0.129 -1]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 1.8e-15
+   observer canonical     A = [0 0;1 0]                  B = [-0.129;-1]    C = [0 1]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 0.0e+00
+   random similarity T    A = [0.018 0.06;-0.005 -0.018] B = [-1.5;-1.7]    C = [0.93 -0.233]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 2.5e-15
+  Invariants under T: G(s), eig(A), ranks of ctrb / obsv. Not invariant: A, B, C entries, ctrb / obsv themselves, Gramians.
+  LTI: |A^3| = 0.0e+00 -> e^{At} = I + At + A^2 t^2/2 exactly (|expm - series| = 0.0e+00 at t = 2).
+       closed-form x(t) vs numerical integration (x0 = [0.3 m, 10 deg, 5 deg], u, w constant, t <= 8 s): max error 8.3e-17
+  LTV (v(t) = v0 + 0.05 t): |A(1)A(2)| = 0.0e+00 -> Phi(t,t0) = I + alpha(t,t0) e2 e3'. Checks on [1, 6] s:
+       |Phi analytic - Phi from the matrix ODE| = 0.0e+00;  group property |Phi(t1,3)Phi(3,t0) - Phi(t1,t0)| = 2.2e-16;
+       forced trajectory (variation of constants) vs ode45: 5.6e-17.  (If A(t1) and A(t2) did not commute, the full series would be needed.)
+
+===== 3. Design decisions =====
+  Controller: state feedback u = -Kx*xhat - Kz*z, z = integral of d_rho_hat.  Why:
+    * the plant is controllable, so state feedback can set the dynamics; LQR gives guaranteed margins for the state-feedback loop
+      and a single knob (Q/R) per channel; pole placement (option) lets you dictate the poles directly.
+    * O1 needs zero steady-state range error for a constant target speed offset: dv_t is a constant disturbance acting at the
+      range integrator, so integral action is required (internal model).
+  Estimator: needed because only y = [rho_hat; beta_hat] is measured, intermittently (every Tm), delayed (Td) and noisy.
+    * eps and the disturbances are unmeasured but observable -> an observer on [x; dv_t; w_t] reconstructs them.
+    * Kalman (default): the measurement noise is known (App. B variances) and varies with range -> optimal weighting.
+      Luenberger (option): pole placement, no noise model; ideal (option): true state, to see the cost of estimation.
+    * Delay: the correction is applied as Phi(Td)*L*(y - C*xhat(t-Td)): exact replay for an LTI model (needs Td <= Tm).
+  Selected here: controller = lqr, observer = kalman, disturbance states = yes.
+
+===== 4a. Controller synthesis =====
+  Integral action feasible? rank[A B; Cz 0] = 4 = n + 1 = 4 -> yes (no transmission zero at s = 0 on the range channel)
+  Augmented pair (Aa, Ba): rank(ctrb) = 4 of 4.
+  Kd (rows dv_f, w_f; cols d_rho, beta, eps, int d_rho):
+   -0.6689   -0.0000   -0.0000   -0.1077
+    0.0000   -0.4024   -0.1722    0.0000
+
+  closed-loop |eig| (discrete): 0.977 0.980 0.987 0.994 
+  K block-diagonal (range loop / bearing loop decoupled)? yes
+
+===== 4b. Observer synthesis =====
+  measurement std at d*: rho_hat 0.215 m (15.4%), beta_hat 13.63 deg
+  observable pair (Phi(Tm), Co): rank(obsv) = 5 of 5
+  observer error poles, |z| per measurement: 0.781 0.781 0.843 0.917 0.917 
+  (compare with the controller: the observer should be faster, but not so fast that it amplifies measurement noise)
+  innovation gate: nu'*inv(S)*nu <= 9.21 (chi2, 2 dof), S inflated x1, sqrt(diag(S)) = [0.276 m, 16.18 deg]; larger innovations are clipped (not discarded), only near lock
+
+===== 4c. Robustness O5 (revised): state-feedback loop at the plant input, actuator lags, information delay T_eff (Pade) =====
+  T_eff = 0.525 s. O5 (revised): delay margin beyond T_eff >= 0.53 s and balanced disk margin >= 0.50 per loop.
+6 states removed.
+  range    PM  46.4 deg @ 0.69 rad/s, GM  10.2 dB | delay margin 1.18 s beyond T_eff, disk alpha 0.77 (+-7.1 dB, +-42 deg) -> PASS
+6 states removed.
+  bearing  PM  58.6 deg @ 0.59 rad/s, GM  12.4 dB | delay margin 1.74 s beyond T_eff, disk alpha 1.00 (+-9.5 dB, +-53 deg) -> PASS
+  MIMO check: peak sensitivity max sigma(S) = 1.70 (4.6 dB); loop coupling max|Lij|/|Lii| = 4.4e-16 (0 => loop-at-a-time margins exact)
+
+===== 4d. Lyapunov and BIBO characterisation =====
+  open loop: for a > 0, A has a nontrivial zero Jordan block -> Lyapunov UNSTABLE; G(s) has poles at s = 0 -> not BIBO stable.
+  continuous loop: Acl'P + P Acl = -I -> P = P' > 0 (eig 0.793 .. 10.6): V = x'Px decreases along trajectories -> asymptotically stable (max Re(eig) = -0.112)
+  discrete loop (Ts): Acl'P Acl - P = -I -> P > 0 (eig 16.4 .. 212): asymptotically stable (spectral radius 0.994)
+  separation principle: with the exact Phi(Td) replay the observer error obeys e+ = Phi_m (I - L Co) e independently of K, so spec(loop) =
+    spec(Acl) U spec(observer) for the LTI loop. It is lost with saturation, actuator lags (not in the observer) and the nonlinear plant: see S3.
+
+===== 4e. MIMO pole placement: non-uniqueness and partial controllability =====
+  (i) same poles [-0.3 -0.3 -0.42], two different gains (rows dv_f, w_f; cols d_rho, beta, eps):
+      per-channel (decoupled) K = [-0.3 0 0;0 -0.98 0.26]   |K|_F = 1.06, cond(V) = 22.9, eig = [-0.42 -0.3 -0.3]
+      full-MIMO place()         K = [-0.3 0 0;0 -0.98 0.26]   |K|_F = 1.06, cond(V) = 22.9, eig = [-0.42 -0.3 -0.3]
+      -> with m = 2 inputs K is not unique: the poles can be assigned to different channels and the eigenvectors are free. place() chose its own
+         channel assignment and eigenvectors; the per-channel design fixes both (range gets -0.3, bearing gets [-0.3 -0.42]) and keeps the loops readable.
+  (ii) v0 = 0: controllable subspace has dimension 2 of 3 (Kalman coordinates, dims [co c-no nc-o nc-no] = [2 0 0 1]).
+       Placed [-0.3 -0.48] on it; closed-loop eig(A - B K) = [-0.48 -0.3 0] -> the uncontrollable mode (eps, a = 0) stays at 0:
+       not stabilizable, which is why the controller needs v0 > 0.
+
+===== S1. Linear vs nonlinear model =====
+  max |numeric Jacobian - (A,B,E)| = 1.00e-12
+  normalized RMS error, nonlinear plant vs LTI model under the same discrete state feedback (offsets = scale * base):
+    scale 0.25 (d_rho0 0.07 m, beta0 5 deg, eps0 5 deg): d_rho 0.009  beta 0.030  eps 0.055
+    scale 0.50 (d_rho0 0.15 m, beta0 10 deg, eps0 10 deg): d_rho 0.023  beta 0.060  eps 0.110
+    scale 1.00 (d_rho0 0.30 m, beta0 20 deg, eps0 20 deg): d_rho 0.061  beta 0.119  eps 0.220
+    scale 1.50 (d_rho0 0.45 m, beta0 30 deg, eps0 30 deg): d_rho 0.119  beta 0.180  eps 0.333
+    scale 2.00 (d_rho0 0.60 m, beta0 40 deg, eps0 40 deg): d_rho 0.199  beta 0.243  eps 0.453
+
+===== S3. Closed loop: nonlinear plant + acoustic sensor model + delays + observer + controller =====
+  demo run (start 0.50 m too far, 10 deg bearing, target +0.03 m/s): settling Inf s, overshoot 0.0 %, RMS beta 0.97 deg, yss 909.1 mm
+  demo run: gate clipped 0 of 120 valid samples; watchdog stopped the follower for 0.0 s; min range 1.900 m (rho_safe 0.400 m)
+
+  transient, no disturbance (O3), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     6.804 +-  3.106   worst  10.752
+    RMS beta, last 10 s [deg]            2.438 +-  0.515   worst   3.322
+    steady-state range error [m]         0.012 +-  0.016   worst   0.035
+    min range [m]                        1.363 +-  0.017   worst   1.326
+    runs with min range < rho_safe     0 of 10
+
+  constant target speed offset (O1), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     8.434 +-  0.000   worst   8.434
+    RMS beta, last 10 s [deg]            2.141 +-  0.650   worst   3.244
+    steady-state range error [m]         0.198 +-  0.258   worst   0.607
+    min range [m]                        1.384 +-  0.099   worst   1.292
+    runs with min range < rho_safe     0 of 10
+
+  stress: reflections 15%, drops 20%, period jitter +-20%, speed offset (gate ON), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    12.701 +- 16.275   worst  40.817
+    RMS beta, last 10 s [deg]            8.739 +-  3.121   worst  14.413
+    steady-state range error [m]         0.358 +-  0.522   worst   1.239
+    min range [m]                        1.459 +-  0.269   worst   1.238
+    runs with min range < rho_safe     0 of 10
+
+  same stress, gate OFF, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    12.602 +- 16.240   worst  40.817
+    RMS beta, last 10 s [deg]            8.791 +-  3.171   worst  14.423
+    steady-state range error [m]         0.359 +-  0.523   worst   1.245
+    min range [m]                        1.460 +-  0.268   worst   1.238
+    runs with min range < rho_safe     0 of 10
+
+  multipath at the horn12 target (fringe 0.07, room bias 10 deg), speed offset, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    13.790 +- 23.885   worst  41.370
+    RMS beta, last 10 s [deg]           13.648 +-  7.244   worst  29.353
+    steady-state range error [m]         0.435 +-  0.477   worst   1.069
+    min range [m]                        1.438 +-  0.226   worst   1.241
+    runs with min range < rho_safe     0 of 10
+
+  multipath at the s1 level (fringe 0.144, room bias 23 deg), speed offset, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     0.000 +-  0.000   worst   0.000
+    RMS beta, last 10 s [deg]           32.248 +- 11.165   worst  44.838
+    steady-state range error [m]         1.439 +-  0.801   worst   2.856
+    min range [m]                        1.623 +-  0.200   worst   1.333
+    runs with min range < rho_safe     0 of 10
+
+saved C:\Users\Admin\Projects\Audio-Tracking-Rover\Runs\2026-11-30\20261130T062859_matlab_phase_e\gains.json (controller and observer matrices)
+
+===== S4. Simulink implementation check (Matlab/acoustic_pursuit_loop.slx) against the reference simulation =====
+  noise-free: Simulink vs reference simulation: max |range diff| 0.0019 m, max |bearing diff| 0.238 deg over 40 s
+  with measured noise + horn12-target multipath: last-10-s range error +0.049 m, bearing RMS 23.9 deg
+
+===== C. Chapter 6 results (LQR / LQI / LQE / LQG), continuous-time design model =====
+  LQI (lqi):  K = [Kx | Kz] =
+   -0.6776   -0.0000    0.0000    0.1095
+    0.0000   -0.4082   -0.1734   -0.0000
+
+  ARE solution P = S (symmetric, positive definite: eig [1.374 2.984 7.412 17.421])
+  closed-loop poles: [-0.112 -0.266 -0.411 -0.47]
+  C1 effect of R (lecture slides 18-21):
+    R x 0.1 (aggressive)     K = [-1.759 0 0 0.346;0 -1.291 -0.342 0]   peak |dv| 0.53 m/s, peak |w| 0.34 rad/s
+    R (design)               K = [-0.678 0 0 0.11;0 -0.408 -0.173 0]   peak |dv| 0.20 m/s, peak |w| 0.11 rad/s
+    R x 10 (conservative)    K = [-0.305 0 0 0.035;0 -0.129 -0.109 0]   peak |dv| 0.09 m/s, peak |w| 0.03 rad/s
+  C3 LQR K = [-0.49 0 0;0 -0.408 -0.173]: steady range error under dv_t = 0.05 m/s: 0.102 m (analytic dv_t/|k_e| = 0.102 m); LQI: 3.1e-05 m
+  C4 LQE (lqe, continuous, G = I, W = diag(observer_qw), V = diag(sigma^2) Tm): Kalman gain rows [d_rho beta eps dv_t w_t]
+    V x 0.01 (trusts the sensor)   Ke = [3.75 0;0 2.579;0 10.757;4.762 0;0 2.787]
+    V (measured noise)             Ke = [0.999 0;0 0.7;0 1.753;0.476 0;0 0.279]
+    V x 100 (trusts the model)     Ke = [0.309 0;0 0.307;0 0.366;0.048 0;0 0.028]
+    V x 0.01 (trusts the sensor)   RMS estimate error: d_rho 0.202 m, beta 11.5 deg, eps 44.9 deg
+    V (measured noise)             RMS estimate error: d_rho 0.105 m, beta 8.9 deg, eps 21.5 deg
+    V x 100 (trusts the model)     RMS estimate error: d_rho 0.068 m, beta 4.9 deg, eps 6.8 deg
+    RMS-optimal V scale for this target (eps): 316 x the measured noise (W = observer_qw assumes faster manoeuvres)
+  C5 separation: controller poles [-0.112 -0.266 -0.411 -0.47] (continuous) U observer |z| per Tm [0.778 0.778 0.916 0.916 0.84]
+
+===== D. Design figures 1, 2, 3, 7 (T_eff = 0.494 s from the measured timing, horn offset 0.13 m) =====
+  fig 1: at v0 = 0.18 m/s ranks 3 / 3, lambda_min(Wc) = 0.089, lambda_min(Wo) = 0.422; at v0 = 0 ranks 2 / 2
+  fig 2: LQI        range: wc 0.68 rad/s, PM 47.8 deg, delay margin 1.23 s, disk 0.81 | bearing: wc 0.60, PM 59.6, DM 1.72 s, disk 1.01
+         placement  range: wc 0.75 rad/s, PM 44.8 deg, delay margin 1.05 s, disk 0.74 | bearing: wc 0.73, PM 49.7, DM 1.20 s, disk 0.85
+  fig 3: LQI poles [-0.505 -0.411 -0.266 -0.104] 1/s; placement [-0.45 -0.42 -0.3 -0.3]; observer [-0.506+0.478i -0.506-0.478i -0.177+0.27i -0.177-0.27i -0.35] (|z| per Tm [0.783 0.783 0.844 0.918 0.918])
+  fig 7: legacy fixed (0.8 / 1.0)             range PM 57 deg, GM 9.8 dB, DM 1.26 s | worst bearing PM 41.8 deg at rho 1.26 m, min GM 7.1 dB, min DM 0.68 s | O5 (lags x1 / x1.5) no / no
+  fig 7: pole placement, lambda_beta = 0.60   range PM 53 deg, GM 8.8 dB, DM 1.05 s | worst bearing PM 50.1 deg at rho 1.23 m, min GM 10.3 dB, min DM 1.18 s | O5 (lags x1 / x1.5) yes / yes
+  fig 7: scheduled LQR, lambda_beta = 0.60    range PM 53 deg, GM 8.8 dB, DM 1.05 s | worst bearing PM 48.3 deg at rho 1.23 m, min GM 9.4 dB, min DM 1.02 s | O5 (lags x1 / x1.5) yes / yes
+  design rule: largest LQR bearing rate meeting O5 along the approach (lags x1 and x1.5) = 0.60 (config 0.60)
+Phase E MATLAB design, config C:\Users\Admin\Projects\Audio-Tracking-Rover\Config\measured_config.json, output Runs/2026-11-30/20261130T062859_matlab_phase_e
+
+===== 1. System identification =====
+  Design model: LTI, continuous-time, n = 3 states, m = 2 controlled inputs, q = 2 outputs, 2 disturbance inputs.
+  => MIMO (2 x 2). It is also sampled-data (control Ts = 0.05 s, measurements every Tm = 0.50 s) and delayed (Td = 0.05 s,
+     pair gap Tdw = 0.40 s, replay to the pair midpoint Td_obs = 0.25 s, information delay T_eff = 0.53 s).
+  Poles of A: 0 0 0   -> all at the origin: for a > 0, the nontrivial nilpotent Jordan block makes the free response UNSTABLE.
+  Classification: the plant is NONLINEAR (Eq. nl); the design model is its linearization about straight-line pursuit: LTI at fixed v0
+    (valid for small d_rho, beta, eps: see S1), dynamic (integrators), causal, deterministic. If v0 varies, A(t) is time-varying: see 2b.
+    Hybrid structure: continuous plant, discrete controller / observer (Ts), intermittent measurements (Tm), causal delay Td (handled by the
+    exact replay Phi(Td), so the design model stays finite-dimensional).
+  Transfer matrix G(s) = C(sI-A)^-1 B = diag( -1/s , -(s+a)/s^2 ),  a = 0.129   (check vs numeric: 0.0e+00)
+  => the 2x2 MIMO plant is input-output DECOUPLED: range loop (dv_f -> d_rho, SISO) and bearing loop (w_f -> beta, SISO,
+     with eps as a hidden state and a zero at s = -a). A block-diagonal gain therefore gives two SISO designs.
+
+===== 2. Structural analysis: Kalman rank tests, Kalman canonical form =====
+
+  (i) plant, nominal a
+    n = 3, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 3, rank(obsv) = 3 -> controllable: yes, observable: yes
+    At lambda = +0: rank[lI-A, B] = 3 (controllable mode), rank[lI-A; C] = 3 (observable mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 3, eig = [0 0 0]
+    stabilizable: yes   detectable: yes
+
+  (ii) degenerate case v0 -> 0 (a = 0): shows what hidden parts look like
+    n = 3, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 2, rank(obsv) = 2 -> controllable: no, observable: no
+    At lambda = +0: rank[lI-A, B] = 2 (UNCONTROLLABLE mode), rank[lI-A; C] = 2 (UNOBSERVABLE mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 2, eig = [0 0]
+      uncontrollable & unobservable (nc,no)    dim 1, eig = 0
+    stabilizable: no (marginal modes present)   detectable: no (marginal modes present)
+
+  (iii) plant + constant target-disturbance states [dv_t; w_t]
+    n = 5, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 3, rank(obsv) = 5 -> controllable: no, observable: yes
+    At lambda = +0: rank[lI-A, B] = 3 (UNCONTROLLABLE mode), rank[lI-A; C] = 5 (observable mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 3, eig = [0 0 0]
+      uncontrollable & observable (nc,o)       dim 2, eig = [0 0]
+    stabilizable: no (marginal modes present)   detectable: yes
+
+  HOW EACH PART IS TREATED
+   - plant (i): fully controllable and observable -> no hidden modes: state feedback can place all poles, an observer can
+     estimate all states (eps is not measured but is observable through beta', the disturbances through rho').
+   - case (ii): the uncontrollable/unobservable parts are marginal (eigenvalue 0): NOT stabilizable/detectable.
+     Meaning: if the rovers stop (v0 = 0) the heading eps can no longer be inferred nor corrected: keep v0 > 0.
+   - case (iii): the 2 disturbance states are UNCONTROLLABLE by u (by nature) but OBSERVABLE. They are marginal (constant),
+     so they cannot be stabilized, and need not be: they are ESTIMATED by the observer and REJECTED by integral action
+     (internal-model principle). Without them in the observer, a constant dv_t biases the estimate and the integrator.
+
+===== S2. Conditioning of the Gramians vs a = v0/d*  (finite horizon, tolerance-scaled coordinates) =====
+  a =  0.00  rank(ctrb) 2  rank(obsv) 2   cond(Wc) 2.5e+18   cond(Wo) Inf
+  a =  0.05  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 1.3e+03   cond(Wo) 4.0e+01
+  a =  0.13  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 4.0e+02   cond(Wo) 1.4e+01
+  a =  0.25  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 2.6e+02   cond(Wo) 1.9e+01
+  a =  0.50  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 2.8e+02   cond(Wo) 5.4e+01
+  a =  1.00  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 4.9e+02   cond(Wo) 2.0e+02
+  a =  2.50  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 1.8e+03   cond(Wo) 1.2e+03
+
+===== 2b. Non-unique state models, analytic trajectories (LTI and LTV), state transition matrices =====
+  Bearing channel G(s) = -(s + a)/s^2, a = 0.129 (numeric check 2.5e-15). x -> T x gives (T A T^-1, T B, C T^-1): same G(s), different state model.
+   original [beta; eps]   A = [0 0.129;0 0]              B = [-1;-1]        C = [1 0]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 0.0e+00
+   controller canonical   A = [0 1;0 0]                  B = [0;1]          C = [-0.129 -1]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 1.8e-15
+   observer canonical     A = [0 0;1 0]                  B = [-0.129;-1]    C = [0 1]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 0.0e+00
+   random similarity T    A = [0.018 0.06;-0.005 -0.018] B = [-1.5;-1.7]    C = [0.93 -0.233]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 2.5e-15
+  Invariants under T: G(s), eig(A), ranks of ctrb / obsv. Not invariant: A, B, C entries, ctrb / obsv themselves, Gramians.
+  LTI: |A^3| = 0.0e+00 -> e^{At} = I + At + A^2 t^2/2 exactly (|expm - series| = 0.0e+00 at t = 2).
+       closed-form x(t) vs numerical integration (x0 = [0.3 m, 10 deg, 5 deg], u, w constant, t <= 8 s): max error 8.3e-17
+  LTV (v(t) = v0 + 0.05 t): |A(1)A(2)| = 0.0e+00 -> Phi(t,t0) = I + alpha(t,t0) e2 e3'. Checks on [1, 6] s:
+       |Phi analytic - Phi from the matrix ODE| = 0.0e+00;  group property |Phi(t1,3)Phi(3,t0) - Phi(t1,t0)| = 2.2e-16;
+       forced trajectory (variation of constants) vs ode45: 5.6e-17.  (If A(t1) and A(t2) did not commute, the full series would be needed.)
+
+===== 3. Design decisions =====
+  Controller: state feedback u = -Kx*xhat - Kz*z, z = integral of d_rho_hat.  Why:
+    * the plant is controllable, so state feedback can set the dynamics; LQR gives guaranteed margins for the state-feedback loop
+      and a single knob (Q/R) per channel; pole placement (option) lets you dictate the poles directly.
+    * O1 needs zero steady-state range error for a constant target speed offset: dv_t is a constant disturbance acting at the
+      range integrator, so integral action is required (internal model).
+  Estimator: needed because only y = [rho_hat; beta_hat] is measured, intermittently (every Tm), delayed (Td) and noisy.
+    * eps and the disturbances are unmeasured but observable -> an observer on [x; dv_t; w_t] reconstructs them.
+    * Kalman (default): the measurement noise is known (App. B variances) and varies with range -> optimal weighting.
+      Luenberger (option): pole placement, no noise model; ideal (option): true state, to see the cost of estimation.
+    * Delay: the correction is applied as Phi(Td)*L*(y - C*xhat(t-Td)): exact replay for an LTI model (needs Td <= Tm).
+  Selected here: controller = lqr, observer = kalman, disturbance states = yes.
+
+===== 4a. Controller synthesis =====
+  Integral action feasible? rank[A B; Cz 0] = 4 = n + 1 = 4 -> yes (no transmission zero at s = 0 on the range channel)
+  Augmented pair (Aa, Ba): rank(ctrb) = 4 of 4.
+  Kd (rows dv_f, w_f; cols d_rho, beta, eps, int d_rho):
+   -0.6689   -0.0000   -0.0000   -0.1077
+    0.0000   -0.4024   -0.1722    0.0000
+
+  closed-loop |eig| (discrete): 0.977 0.980 0.987 0.994 
+  K block-diagonal (range loop / bearing loop decoupled)? yes
+
+===== 4b. Observer synthesis =====
+  measurement std at d*: rho_hat 0.215 m (15.4%), beta_hat 13.63 deg
+  observable pair (Phi(Tm), Co): rank(obsv) = 5 of 5
+  observer error poles, |z| per measurement: 0.781 0.781 0.843 0.917 0.917 
+  (compare with the controller: the observer should be faster, but not so fast that it amplifies measurement noise)
+  innovation gate: nu'*inv(S)*nu <= 9.21 (chi2, 2 dof), S inflated x1, sqrt(diag(S)) = [0.276 m, 16.18 deg]; larger innovations are clipped (not discarded), only near lock
+
+===== 4c. Robustness O5 (revised): state-feedback loop at the plant input, actuator lags, information delay T_eff (Pade) =====
+  T_eff = 0.525 s. O5 (revised): delay margin beyond T_eff >= 0.53 s and balanced disk margin >= 0.50 per loop.
+6 states removed.
+  range    PM  46.4 deg @ 0.69 rad/s, GM  10.2 dB | delay margin 1.18 s beyond T_eff, disk alpha 0.77 (+-7.1 dB, +-42 deg) -> PASS
+6 states removed.
+  bearing  PM  58.6 deg @ 0.59 rad/s, GM  12.4 dB | delay margin 1.74 s beyond T_eff, disk alpha 1.00 (+-9.5 dB, +-53 deg) -> PASS
+  MIMO check: peak sensitivity max sigma(S) = 1.70 (4.6 dB); loop coupling max|Lij|/|Lii| = 4.4e-16 (0 => loop-at-a-time margins exact)
+
+===== 4d. Lyapunov and BIBO characterisation =====
+  open loop: for a > 0, A has a nontrivial zero Jordan block -> Lyapunov UNSTABLE; G(s) has poles at s = 0 -> not BIBO stable.
+  continuous loop: Acl'P + P Acl = -I -> P = P' > 0 (eig 0.793 .. 10.6): V = x'Px decreases along trajectories -> asymptotically stable (max Re(eig) = -0.112)
+  discrete loop (Ts): Acl'P Acl - P = -I -> P > 0 (eig 16.4 .. 212): asymptotically stable (spectral radius 0.994)
+  separation principle: with the exact Phi(Td) replay the observer error obeys e+ = Phi_m (I - L Co) e independently of K, so spec(loop) =
+    spec(Acl) U spec(observer) for the LTI loop. It is lost with saturation, actuator lags (not in the observer) and the nonlinear plant: see S3.
+
+===== 4e. MIMO pole placement: non-uniqueness and partial controllability =====
+  (i) same poles [-0.3 -0.3 -0.42], two different gains (rows dv_f, w_f; cols d_rho, beta, eps):
+      per-channel (decoupled) K = [-0.3 0 0;0 -0.98 0.26]   |K|_F = 1.06, cond(V) = 22.9, eig = [-0.42 -0.3 -0.3]
+      full-MIMO place()         K = [-0.3 0 0;0 -0.98 0.26]   |K|_F = 1.06, cond(V) = 22.9, eig = [-0.42 -0.3 -0.3]
+      -> with m = 2 inputs K is not unique: the poles can be assigned to different channels and the eigenvectors are free. place() chose its own
+         channel assignment and eigenvectors; the per-channel design fixes both (range gets -0.3, bearing gets [-0.3 -0.42]) and keeps the loops readable.
+  (ii) v0 = 0: controllable subspace has dimension 2 of 3 (Kalman coordinates, dims [co c-no nc-o nc-no] = [2 0 0 1]).
+       Placed [-0.3 -0.48] on it; closed-loop eig(A - B K) = [-0.48 -0.3 0] -> the uncontrollable mode (eps, a = 0) stays at 0:
+       not stabilizable, which is why the controller needs v0 > 0.
+
+===== S1. Linear vs nonlinear model =====
+  max |numeric Jacobian - (A,B,E)| = 1.00e-12
+  normalized RMS error, nonlinear plant vs LTI model under the same discrete state feedback (offsets = scale * base):
+    scale 0.25 (d_rho0 0.07 m, beta0 5 deg, eps0 5 deg): d_rho 0.009  beta 0.030  eps 0.055
+    scale 0.50 (d_rho0 0.15 m, beta0 10 deg, eps0 10 deg): d_rho 0.023  beta 0.060  eps 0.110
+    scale 1.00 (d_rho0 0.30 m, beta0 20 deg, eps0 20 deg): d_rho 0.061  beta 0.119  eps 0.220
+    scale 1.50 (d_rho0 0.45 m, beta0 30 deg, eps0 30 deg): d_rho 0.119  beta 0.180  eps 0.333
+    scale 2.00 (d_rho0 0.60 m, beta0 40 deg, eps0 40 deg): d_rho 0.199  beta 0.243  eps 0.453
+
+===== S3. Closed loop: nonlinear plant + acoustic sensor model + delays + observer + controller =====
+  demo run (start 0.50 m too far, 10 deg bearing, target +0.03 m/s): settling Inf s, overshoot 0.0 %, RMS beta 0.97 deg, yss 909.1 mm
+  demo run: gate clipped 0 of 120 valid samples; watchdog stopped the follower for 0.0 s; min range 1.900 m (rho_safe 0.400 m)
+
+  transient, no disturbance (O3), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     6.804 +-  3.106   worst  10.752
+    RMS beta, last 10 s [deg]            2.438 +-  0.515   worst   3.322
+    steady-state range error [m]         0.012 +-  0.016   worst   0.035
+    min range [m]                        1.363 +-  0.017   worst   1.326
+    runs with min range < rho_safe     0 of 10
+
+  constant target speed offset (O1), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     8.434 +-  0.000   worst   8.434
+    RMS beta, last 10 s [deg]            2.141 +-  0.650   worst   3.244
+    steady-state range error [m]         0.198 +-  0.258   worst   0.607
+    min range [m]                        1.384 +-  0.099   worst   1.292
+    runs with min range < rho_safe     0 of 10
+
+  stress: reflections 15%, drops 20%, period jitter +-20%, speed offset (gate ON), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    12.701 +- 16.275   worst  40.817
+    RMS beta, last 10 s [deg]            8.739 +-  3.121   worst  14.413
+    steady-state range error [m]         0.358 +-  0.522   worst   1.239
+    min range [m]                        1.459 +-  0.269   worst   1.238
+    runs with min range < rho_safe     0 of 10
+
+  same stress, gate OFF, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    12.602 +- 16.240   worst  40.817
+    RMS beta, last 10 s [deg]            8.791 +-  3.171   worst  14.423
+    steady-state range error [m]         0.359 +-  0.523   worst   1.245
+    min range [m]                        1.460 +-  0.268   worst   1.238
+    runs with min range < rho_safe     0 of 10
+
+  multipath at the horn12 target (fringe 0.07, room bias 10 deg), speed offset, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    13.790 +- 23.885   worst  41.370
+    RMS beta, last 10 s [deg]           13.648 +-  7.244   worst  29.353
+    steady-state range error [m]         0.435 +-  0.477   worst   1.069
+    min range [m]                        1.438 +-  0.226   worst   1.241
+    runs with min range < rho_safe     0 of 10
+
+  multipath at the s1 level (fringe 0.144, room bias 23 deg), speed offset, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     0.000 +-  0.000   worst   0.000
+    RMS beta, last 10 s [deg]           32.248 +- 11.165   worst  44.838
+    steady-state range error [m]         1.439 +-  0.801   worst   2.856
+    min range [m]                        1.623 +-  0.200   worst   1.333
+    runs with min range < rho_safe     0 of 10
+
+saved Runs\2026-11-30\20261130T062859_matlab_phase_e\gains.json (controller and observer matrices)
+
+===== S4. Simulink implementation check (Matlab/acoustic_pursuit_loop.slx) against the reference simulation =====
+  noise-free: Simulink vs reference simulation: max |range diff| 0.0019 m, max |bearing diff| 0.238 deg over 40 s
+  with measured noise + horn12-target multipath: last-10-s range error +0.049 m, bearing RMS 23.9 deg
+
+===== C. Chapter 6 results (LQR / LQI / LQE / LQG), continuous-time design model =====
+  LQI (lqi):  K = [Kx | Kz] =
+   -0.6776   -0.0000    0.0000    0.1095
+    0.0000   -0.4082   -0.1734   -0.0000
+
+  ARE solution P = S (symmetric, positive definite: eig [1.374 2.984 7.412 17.421])
+  closed-loop poles: [-0.112 -0.266 -0.411 -0.47]
+  C1 effect of R (lecture slides 18-21):
+    R x 0.1 (aggressive)     K = [-1.759 0 0 0.346;0 -1.291 -0.342 0]   peak |dv| 0.53 m/s, peak |w| 0.34 rad/s
+    R (design)               K = [-0.678 0 0 0.11;0 -0.408 -0.173 0]   peak |dv| 0.20 m/s, peak |w| 0.11 rad/s
+    R x 10 (conservative)    K = [-0.305 0 0 0.035;0 -0.129 -0.109 0]   peak |dv| 0.09 m/s, peak |w| 0.03 rad/s
+  C3 LQR K = [-0.49 0 0;0 -0.408 -0.173]: steady range error under dv_t = 0.05 m/s: 0.102 m (analytic dv_t/|k_e| = 0.102 m); LQI: 3.1e-05 m
+  C4 LQE (lqe, continuous, G = I, W = diag(observer_qw), V = diag(sigma^2) Tm): Kalman gain rows [d_rho beta eps dv_t w_t]
+    V x 0.01 (trusts the sensor)   Ke = [3.75 0;0 2.579;0 10.757;4.762 0;0 2.787]
+    V (measured noise)             Ke = [0.999 0;0 0.7;0 1.753;0.476 0;0 0.279]
+    V x 100 (trusts the model)     Ke = [0.309 0;0 0.307;0 0.366;0.048 0;0 0.028]
+    V x 0.01 (trusts the sensor)   RMS estimate error: d_rho 0.202 m, beta 11.5 deg, eps 44.9 deg
+    V (measured noise)             RMS estimate error: d_rho 0.105 m, beta 8.9 deg, eps 21.5 deg
+    V x 100 (trusts the model)     RMS estimate error: d_rho 0.068 m, beta 4.9 deg, eps 6.8 deg
+    RMS-optimal V scale for this target (eps): 316 x the measured noise (W = observer_qw assumes faster manoeuvres)
+  C5 separation: controller poles [-0.112 -0.266 -0.411 -0.47] (continuous) U observer |z| per Tm [0.778 0.778 0.916 0.916 0.84]
+
+===== D. Design figures 1, 2, 3, 7 (T_eff = 0.494 s from the measured timing, horn offset 0.13 m) =====
+  fig 1: at v0 = 0.18 m/s ranks 3 / 3, lambda_min(Wc) = 0.089, lambda_min(Wo) = 0.422; at v0 = 0 ranks 2 / 2
+  fig 2: LQI        range: wc 0.68 rad/s, PM 47.8 deg, delay margin 1.23 s, disk 0.81 | bearing: wc 0.60, PM 59.6, DM 1.72 s, disk 1.01
+         placement  range: wc 0.75 rad/s, PM 44.8 deg, delay margin 1.05 s, disk 0.74 | bearing: wc 0.73, PM 49.7, DM 1.20 s, disk 0.85
+  fig 3: LQI poles [-0.505 -0.411 -0.266 -0.104] 1/s; placement [-0.45 -0.42 -0.3 -0.3]; observer [-0.506+0.478i -0.506-0.478i -0.177+0.27i -0.177-0.27i -0.35] (|z| per Tm [0.783 0.783 0.844 0.918 0.918])
+  fig 7: legacy fixed (0.8 / 1.0)             range PM 57 deg, GM 9.8 dB, DM 1.26 s | worst bearing PM 41.8 deg at rho 1.26 m, min GM 7.1 dB, min DM 0.68 s | O5 (lags x1 / x1.5) no / no
+  fig 7: pole placement, lambda_beta = 0.60   range PM 53 deg, GM 8.8 dB, DM 1.05 s | worst bearing PM 50.1 deg at rho 1.23 m, min GM 10.3 dB, min DM 1.18 s | O5 (lags x1 / x1.5) yes / yes
+  fig 7: scheduled LQR, lambda_beta = 0.60    range PM 53 deg, GM 8.8 dB, DM 1.05 s | worst bearing PM 48.3 deg at rho 1.23 m, min GM 9.4 dB, min DM 1.02 s | O5 (lags x1 / x1.5) yes / yes
+  design rule: largest LQR bearing rate meeting O5 along the approach (lags x1 and x1.5) = 0.60 (config 0.60)
+Phase E MATLAB design, config C:\Users\Admin\Projects\Audio-Tracking-Rover\Config\measured_config.json, output Runs/2026-11-30/20261130T062859_matlab_phase_e
+
+===== 1. System identification =====
+  Design model: LTI, continuous-time, n = 3 states, m = 2 controlled inputs, q = 2 outputs, 2 disturbance inputs.
+  => MIMO (2 x 2). It is also sampled-data (control Ts = 0.05 s, measurements every Tm = 0.50 s) and delayed (Td = 0.05 s,
+     pair gap Tdw = 0.40 s, replay to the pair midpoint Td_obs = 0.25 s, information delay T_eff = 0.53 s).
+  Poles of A: 0 0 0   -> all at the origin: for a > 0, the nontrivial nilpotent Jordan block makes the free response UNSTABLE.
+  Classification: the plant is NONLINEAR (Eq. nl); the design model is its linearization about straight-line pursuit: LTI at fixed v0
+    (valid for small d_rho, beta, eps: see S1), dynamic (integrators), causal, deterministic. If v0 varies, A(t) is time-varying: see 2b.
+    Hybrid structure: continuous plant, discrete controller / observer (Ts), intermittent measurements (Tm), causal delay Td (handled by the
+    exact replay Phi(Td), so the design model stays finite-dimensional).
+  Transfer matrix G(s) = C(sI-A)^-1 B = diag( -1/s , -(s+a)/s^2 ),  a = 0.129   (check vs numeric: 0.0e+00)
+  => the 2x2 MIMO plant is input-output DECOUPLED: range loop (dv_f -> d_rho, SISO) and bearing loop (w_f -> beta, SISO,
+     with eps as a hidden state and a zero at s = -a). A block-diagonal gain therefore gives two SISO designs.
+
+===== 2. Structural analysis: Kalman rank tests, Kalman canonical form =====
+
+  (i) plant, nominal a
+    n = 3, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 3, rank(obsv) = 3 -> controllable: yes, observable: yes
+    At lambda = +0: rank[lI-A, B] = 3 (controllable mode), rank[lI-A; C] = 3 (observable mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 3, eig = [0 0 0]
+    stabilizable: yes   detectable: yes
+
+  (ii) degenerate case v0 -> 0 (a = 0): shows what hidden parts look like
+    n = 3, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 2, rank(obsv) = 2 -> controllable: no, observable: no
+    At lambda = +0: rank[lI-A, B] = 2 (UNCONTROLLABLE mode), rank[lI-A; C] = 2 (UNOBSERVABLE mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 2, eig = [0 0]
+      uncontrollable & unobservable (nc,no)    dim 1, eig = 0
+    stabilizable: no (marginal modes present)   detectable: no (marginal modes present)
+
+  (iii) plant + constant target-disturbance states [dv_t; w_t]
+    n = 5, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 3, rank(obsv) = 5 -> controllable: no, observable: yes
+    At lambda = +0: rank[lI-A, B] = 3 (UNCONTROLLABLE mode), rank[lI-A; C] = 5 (observable mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 3, eig = [0 0 0]
+      uncontrollable & observable (nc,o)       dim 2, eig = [0 0]
+    stabilizable: no (marginal modes present)   detectable: yes
+
+  HOW EACH PART IS TREATED
+   - plant (i): fully controllable and observable -> no hidden modes: state feedback can place all poles, an observer can
+     estimate all states (eps is not measured but is observable through beta', the disturbances through rho').
+   - case (ii): the uncontrollable/unobservable parts are marginal (eigenvalue 0): NOT stabilizable/detectable.
+     Meaning: if the rovers stop (v0 = 0) the heading eps can no longer be inferred nor corrected: keep v0 > 0.
+   - case (iii): the 2 disturbance states are UNCONTROLLABLE by u (by nature) but OBSERVABLE. They are marginal (constant),
+     so they cannot be stabilized, and need not be: they are ESTIMATED by the observer and REJECTED by integral action
+     (internal-model principle). Without them in the observer, a constant dv_t biases the estimate and the integrator.
+
+===== S2. Conditioning of the Gramians vs a = v0/d*  (finite horizon, tolerance-scaled coordinates) =====
+  a =  0.00  rank(ctrb) 2  rank(obsv) 2   cond(Wc) 2.5e+18   cond(Wo) Inf
+  a =  0.05  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 1.3e+03   cond(Wo) 4.0e+01
+  a =  0.13  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 4.0e+02   cond(Wo) 1.4e+01
+  a =  0.25  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 2.6e+02   cond(Wo) 1.9e+01
+  a =  0.50  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 2.8e+02   cond(Wo) 5.4e+01
+  a =  1.00  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 4.9e+02   cond(Wo) 2.0e+02
+  a =  2.50  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 1.8e+03   cond(Wo) 1.2e+03
+
+===== 2b. Non-unique state models, analytic trajectories (LTI and LTV), state transition matrices =====
+  Bearing channel G(s) = -(s + a)/s^2, a = 0.129 (numeric check 2.5e-15). x -> T x gives (T A T^-1, T B, C T^-1): same G(s), different state model.
+   original [beta; eps]   A = [0 0.129;0 0]              B = [-1;-1]        C = [1 0]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 0.0e+00
+   controller canonical   A = [0 1;0 0]                  B = [0;1]          C = [-0.129 -1]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 1.8e-15
+   observer canonical     A = [0 0;1 0]                  B = [-0.129;-1]    C = [0 1]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 0.0e+00
+   random similarity T    A = [0.018 0.06;-0.005 -0.018] B = [-1.5;-1.7]    C = [0.93 -0.233]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 2.5e-15
+  Invariants under T: G(s), eig(A), ranks of ctrb / obsv. Not invariant: A, B, C entries, ctrb / obsv themselves, Gramians.
+  LTI: |A^3| = 0.0e+00 -> e^{At} = I + At + A^2 t^2/2 exactly (|expm - series| = 0.0e+00 at t = 2).
+       closed-form x(t) vs numerical integration (x0 = [0.3 m, 10 deg, 5 deg], u, w constant, t <= 8 s): max error 8.3e-17
+  LTV (v(t) = v0 + 0.05 t): |A(1)A(2)| = 0.0e+00 -> Phi(t,t0) = I + alpha(t,t0) e2 e3'. Checks on [1, 6] s:
+       |Phi analytic - Phi from the matrix ODE| = 0.0e+00;  group property |Phi(t1,3)Phi(3,t0) - Phi(t1,t0)| = 2.2e-16;
+       forced trajectory (variation of constants) vs ode45: 5.6e-17.  (If A(t1) and A(t2) did not commute, the full series would be needed.)
+
+===== 3. Design decisions =====
+  Controller: state feedback u = -Kx*xhat - Kz*z, z = integral of d_rho_hat.  Why:
+    * the plant is controllable, so state feedback can set the dynamics; LQR gives guaranteed margins for the state-feedback loop
+      and a single knob (Q/R) per channel; pole placement (option) lets you dictate the poles directly.
+    * O1 needs zero steady-state range error for a constant target speed offset: dv_t is a constant disturbance acting at the
+      range integrator, so integral action is required (internal model).
+  Estimator: needed because only y = [rho_hat; beta_hat] is measured, intermittently (every Tm), delayed (Td) and noisy.
+    * eps and the disturbances are unmeasured but observable -> an observer on [x; dv_t; w_t] reconstructs them.
+    * Kalman (default): the measurement noise is known (App. B variances) and varies with range -> optimal weighting.
+      Luenberger (option): pole placement, no noise model; ideal (option): true state, to see the cost of estimation.
+    * Delay: the correction is applied as Phi(Td)*L*(y - C*xhat(t-Td)): exact replay for an LTI model (needs Td <= Tm).
+  Selected here: controller = lqr, observer = kalman, disturbance states = yes.
+
+===== 4a. Controller synthesis =====
+  Integral action feasible? rank[A B; Cz 0] = 4 = n + 1 = 4 -> yes (no transmission zero at s = 0 on the range channel)
+  Augmented pair (Aa, Ba): rank(ctrb) = 4 of 4.
+  Kd (rows dv_f, w_f; cols d_rho, beta, eps, int d_rho):
+   -0.6689   -0.0000   -0.0000   -0.1077
+    0.0000   -0.4024   -0.1722    0.0000
+
+  closed-loop |eig| (discrete): 0.977 0.980 0.987 0.994 
+  K block-diagonal (range loop / bearing loop decoupled)? yes
+
+===== 4b. Observer synthesis =====
+  measurement std at d*: rho_hat 0.215 m (15.4%), beta_hat 13.63 deg
+  observable pair (Phi(Tm), Co): rank(obsv) = 5 of 5
+  observer error poles, |z| per measurement: 0.781 0.781 0.843 0.917 0.917 
+  (compare with the controller: the observer should be faster, but not so fast that it amplifies measurement noise)
+  innovation gate: nu'*inv(S)*nu <= 9.21 (chi2, 2 dof), S inflated x1, sqrt(diag(S)) = [0.276 m, 16.18 deg]; larger innovations are clipped (not discarded), only near lock
+
+===== 4c. Robustness O5 (revised): state-feedback loop at the plant input, actuator lags, information delay T_eff (Pade) =====
+  T_eff = 0.525 s. O5 (revised): delay margin beyond T_eff >= 0.53 s and balanced disk margin >= 0.50 per loop.
+6 states removed.
+  range    PM  46.4 deg @ 0.69 rad/s, GM  10.2 dB | delay margin 1.18 s beyond T_eff, disk alpha 0.77 (+-7.1 dB, +-42 deg) -> PASS
+6 states removed.
+  bearing  PM  58.6 deg @ 0.59 rad/s, GM  12.4 dB | delay margin 1.74 s beyond T_eff, disk alpha 1.00 (+-9.5 dB, +-53 deg) -> PASS
+  MIMO check: peak sensitivity max sigma(S) = 1.70 (4.6 dB); loop coupling max|Lij|/|Lii| = 4.4e-16 (0 => loop-at-a-time margins exact)
+
+===== 4d. Lyapunov and BIBO characterisation =====
+  open loop: for a > 0, A has a nontrivial zero Jordan block -> Lyapunov UNSTABLE; G(s) has poles at s = 0 -> not BIBO stable.
+  continuous loop: Acl'P + P Acl = -I -> P = P' > 0 (eig 0.793 .. 10.6): V = x'Px decreases along trajectories -> asymptotically stable (max Re(eig) = -0.112)
+  discrete loop (Ts): Acl'P Acl - P = -I -> P > 0 (eig 16.4 .. 212): asymptotically stable (spectral radius 0.994)
+  separation principle: with the exact Phi(Td) replay the observer error obeys e+ = Phi_m (I - L Co) e independently of K, so spec(loop) =
+    spec(Acl) U spec(observer) for the LTI loop. It is lost with saturation, actuator lags (not in the observer) and the nonlinear plant: see S3.
+
+===== 4e. MIMO pole placement: non-uniqueness and partial controllability =====
+  (i) same poles [-0.3 -0.3 -0.42], two different gains (rows dv_f, w_f; cols d_rho, beta, eps):
+      per-channel (decoupled) K = [-0.3 0 0;0 -0.98 0.26]   |K|_F = 1.06, cond(V) = 22.9, eig = [-0.42 -0.3 -0.3]
+      full-MIMO place()         K = [-0.3 0 0;0 -0.98 0.26]   |K|_F = 1.06, cond(V) = 22.9, eig = [-0.42 -0.3 -0.3]
+      -> with m = 2 inputs K is not unique: the poles can be assigned to different channels and the eigenvectors are free. place() chose its own
+         channel assignment and eigenvectors; the per-channel design fixes both (range gets -0.3, bearing gets [-0.3 -0.42]) and keeps the loops readable.
+  (ii) v0 = 0: controllable subspace has dimension 2 of 3 (Kalman coordinates, dims [co c-no nc-o nc-no] = [2 0 0 1]).
+       Placed [-0.3 -0.48] on it; closed-loop eig(A - B K) = [-0.48 -0.3 0] -> the uncontrollable mode (eps, a = 0) stays at 0:
+       not stabilizable, which is why the controller needs v0 > 0.
+
+===== S1. Linear vs nonlinear model =====
+  max |numeric Jacobian - (A,B,E)| = 1.00e-12
+  normalized RMS error, nonlinear plant vs LTI model under the same discrete state feedback (offsets = scale * base):
+    scale 0.25 (d_rho0 0.07 m, beta0 5 deg, eps0 5 deg): d_rho 0.009  beta 0.030  eps 0.055
+    scale 0.50 (d_rho0 0.15 m, beta0 10 deg, eps0 10 deg): d_rho 0.023  beta 0.060  eps 0.110
+    scale 1.00 (d_rho0 0.30 m, beta0 20 deg, eps0 20 deg): d_rho 0.061  beta 0.119  eps 0.220
+    scale 1.50 (d_rho0 0.45 m, beta0 30 deg, eps0 30 deg): d_rho 0.119  beta 0.180  eps 0.333
+    scale 2.00 (d_rho0 0.60 m, beta0 40 deg, eps0 40 deg): d_rho 0.199  beta 0.243  eps 0.453
+
+===== S3. Closed loop: nonlinear plant + acoustic sensor model + delays + observer + controller =====
+  demo run (start 0.50 m too far, 10 deg bearing, target +0.03 m/s): settling Inf s, overshoot 0.0 %, RMS beta 0.97 deg, yss 909.1 mm
+  demo run: gate clipped 0 of 120 valid samples; watchdog stopped the follower for 0.0 s; min range 1.900 m (rho_safe 0.400 m)
+
+  transient, no disturbance (O3), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     6.804 +-  3.106   worst  10.752
+    RMS beta, last 10 s [deg]            2.438 +-  0.515   worst   3.322
+    steady-state range error [m]         0.012 +-  0.016   worst   0.035
+    min range [m]                        1.363 +-  0.017   worst   1.326
+    runs with min range < rho_safe     0 of 10
+
+  constant target speed offset (O1), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     8.434 +-  0.000   worst   8.434
+    RMS beta, last 10 s [deg]            2.141 +-  0.650   worst   3.244
+    steady-state range error [m]         0.198 +-  0.258   worst   0.607
+    min range [m]                        1.384 +-  0.099   worst   1.292
+    runs with min range < rho_safe     0 of 10
+
+  stress: reflections 15%, drops 20%, period jitter +-20%, speed offset (gate ON), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    12.701 +- 16.275   worst  40.817
+    RMS beta, last 10 s [deg]            8.739 +-  3.121   worst  14.413
+    steady-state range error [m]         0.358 +-  0.522   worst   1.239
+    min range [m]                        1.459 +-  0.269   worst   1.238
+    runs with min range < rho_safe     0 of 10
+
+  same stress, gate OFF, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    12.602 +- 16.240   worst  40.817
+    RMS beta, last 10 s [deg]            8.791 +-  3.171   worst  14.423
+    steady-state range error [m]         0.359 +-  0.523   worst   1.245
+    min range [m]                        1.460 +-  0.268   worst   1.238
+    runs with min range < rho_safe     0 of 10
+
+  multipath at the horn12 target (fringe 0.07, room bias 10 deg), speed offset, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    13.790 +- 23.885   worst  41.370
+    RMS beta, last 10 s [deg]           13.648 +-  7.244   worst  29.353
+    steady-state range error [m]         0.435 +-  0.477   worst   1.069
+    min range [m]                        1.438 +-  0.226   worst   1.241
+    runs with min range < rho_safe     0 of 10
+
+  multipath at the s1 level (fringe 0.144, room bias 23 deg), speed offset, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     0.000 +-  0.000   worst   0.000
+    RMS beta, last 10 s [deg]           32.248 +- 11.165   worst  44.838
+    steady-state range error [m]         1.439 +-  0.801   worst   2.856
+    min range [m]                        1.623 +-  0.200   worst   1.333
+    runs with min range < rho_safe     0 of 10
+
+saved Runs\2026-11-30\20261130T062859_matlab_phase_e\gains.json (controller and observer matrices)
+
+===== S4. Simulink implementation check (Matlab/acoustic_pursuit_loop.slx) against the reference simulation =====
+  noise-free: Simulink vs reference simulation: max |range diff| 0.0019 m, max |bearing diff| 0.238 deg over 40 s
+  with measured noise + horn12-target multipath: last-10-s range error +0.049 m, bearing RMS 23.9 deg
+
+===== C. Chapter 6 results (LQR / LQI / LQE / LQG), continuous-time design model =====
+  LQI (lqi):  K = [Kx | Kz] =
+   -0.6776   -0.0000    0.0000    0.1095
+    0.0000   -0.4082   -0.1734   -0.0000
+
+  ARE solution P = S (symmetric, positive definite: eig [1.374 2.984 7.412 17.421])
+  closed-loop poles: [-0.112 -0.266 -0.411 -0.47]
+  C1 effect of R (lecture slides 18-21):
+    R x 0.1 (aggressive)     K = [-1.759 0 0 0.346;0 -1.291 -0.342 0]   peak |dv| 0.53 m/s, peak |w| 0.34 rad/s
+    R (design)               K = [-0.678 0 0 0.11;0 -0.408 -0.173 0]   peak |dv| 0.20 m/s, peak |w| 0.11 rad/s
+    R x 10 (conservative)    K = [-0.305 0 0 0.035;0 -0.129 -0.109 0]   peak |dv| 0.09 m/s, peak |w| 0.03 rad/s
+  C3 LQR K = [-0.49 0 0;0 -0.408 -0.173]: steady range error under dv_t = 0.05 m/s: 0.102 m (analytic dv_t/|k_e| = 0.102 m); LQI: 3.1e-05 m
+  C4 LQE (lqe, continuous, G = I, W = diag(observer_qw), V = diag(sigma^2) Tm): Kalman gain rows [d_rho beta eps dv_t w_t]
+    V x 0.01 (trusts the sensor)   Ke = [3.75 0;0 2.579;0 10.757;4.762 0;0 2.787]
+    V (measured noise)             Ke = [0.999 0;0 0.7;0 1.753;0.476 0;0 0.279]
+    V x 100 (trusts the model)     Ke = [0.309 0;0 0.307;0 0.366;0.048 0;0 0.028]
+    V x 0.01 (trusts the sensor)   RMS estimate error: d_rho 0.202 m, beta 11.5 deg, eps 44.9 deg
+    V (measured noise)             RMS estimate error: d_rho 0.105 m, beta 8.9 deg, eps 21.5 deg
+    V x 100 (trusts the model)     RMS estimate error: d_rho 0.068 m, beta 4.9 deg, eps 6.8 deg
+    RMS-optimal V scale for this target (eps): 316 x the measured noise (W = observer_qw assumes faster manoeuvres)
+  C5 separation: controller poles [-0.112 -0.266 -0.411 -0.47] (continuous) U observer |z| per Tm [0.778 0.778 0.916 0.916 0.84]
+
+===== D. Design figures 1, 2, 3, 7 (T_eff = 0.494 s from the measured timing, horn offset 0.13 m) =====
+  fig 1: at v0 = 0.18 m/s ranks 3 / 3, lambda_min(Wc) = 0.089, lambda_min(Wo) = 0.422; at v0 = 0 ranks 2 / 2
+  fig 2: LQI        range: wc 0.68 rad/s, PM 47.8 deg, delay margin 1.23 s, disk 0.81 | bearing: wc 0.60, PM 59.6, DM 1.72 s, disk 1.01
+         placement  range: wc 0.75 rad/s, PM 44.8 deg, delay margin 1.05 s, disk 0.74 | bearing: wc 0.73, PM 49.7, DM 1.20 s, disk 0.85
+  fig 3: LQI poles [-0.505 -0.411 -0.266 -0.104] 1/s; placement [-0.45 -0.42 -0.3 -0.3]; observer [-0.506+0.478i -0.506-0.478i -0.177+0.27i -0.177-0.27i -0.35] (|z| per Tm [0.783 0.783 0.844 0.918 0.918])
+  fig 7: legacy fixed (0.8 / 1.0)             range PM 57 deg, GM 9.8 dB, DM 1.26 s | worst bearing PM 41.8 deg at rho 1.26 m, min GM 7.1 dB, min DM 0.68 s | O5 (lags x1 / x1.5) no / no
+  fig 7: pole placement, lambda_beta = 0.60   range PM 53 deg, GM 8.8 dB, DM 1.05 s | worst bearing PM 50.1 deg at rho 1.23 m, min GM 10.3 dB, min DM 1.18 s | O5 (lags x1 / x1.5) yes / yes
+  fig 7: scheduled LQR, lambda_beta = 0.60    range PM 53 deg, GM 8.8 dB, DM 1.05 s | worst bearing PM 48.3 deg at rho 1.23 m, min GM 9.4 dB, min DM 1.02 s | O5 (lags x1 / x1.5) yes / yes
+  design rule: largest LQR bearing rate meeting O5 along the approach (lags x1 and x1.5) = 0.60 (config 0.60)
+Phase E MATLAB design, config C:\Users\Admin\Projects\Audio-Tracking-Rover\Config\measured_config.json, output Runs/2026-11-30/20261130T062859_matlab_phase_e
+
+===== 1. System identification =====
+  Design model: LTI, continuous-time, n = 3 states, m = 2 controlled inputs, q = 2 outputs, 2 disturbance inputs.
+  => MIMO (2 x 2). It is also sampled-data (control Ts = 0.05 s, measurements every Tm = 0.50 s) and delayed (Td = 0.05 s,
+     pair gap Tdw = 0.40 s, replay to the pair midpoint Td_obs = 0.25 s, information delay T_eff = 0.53 s).
+  Poles of A: 0 0 0   -> all at the origin: for a > 0, the nontrivial nilpotent Jordan block makes the free response UNSTABLE.
+  Classification: the plant is NONLINEAR (Eq. nl); the design model is its linearization about straight-line pursuit: LTI at fixed v0
+    (valid for small d_rho, beta, eps: see S1), dynamic (integrators), causal, deterministic. If v0 varies, A(t) is time-varying: see 2b.
+    Hybrid structure: continuous plant, discrete controller / observer (Ts), intermittent measurements (Tm), causal delay Td (handled by the
+    exact replay Phi(Td), so the design model stays finite-dimensional).
+  Transfer matrix G(s) = C(sI-A)^-1 B = diag( -1/s , -(s+a)/s^2 ),  a = 0.129   (check vs numeric: 0.0e+00)
+  => the 2x2 MIMO plant is input-output DECOUPLED: range loop (dv_f -> d_rho, SISO) and bearing loop (w_f -> beta, SISO,
+     with eps as a hidden state and a zero at s = -a). A block-diagonal gain therefore gives two SISO designs.
+
+===== 2. Structural analysis: Kalman rank tests, Kalman canonical form =====
+
+  (i) plant, nominal a
+    n = 3, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 3, rank(obsv) = 3 -> controllable: yes, observable: yes
+    At lambda = +0: rank[lI-A, B] = 3 (controllable mode), rank[lI-A; C] = 3 (observable mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 3, eig = [0 0 0]
+    stabilizable: yes   detectable: yes
+
+  (ii) degenerate case v0 -> 0 (a = 0): shows what hidden parts look like
+    n = 3, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 2, rank(obsv) = 2 -> controllable: no, observable: no
+    At lambda = +0: rank[lI-A, B] = 2 (UNCONTROLLABLE mode), rank[lI-A; C] = 2 (UNOBSERVABLE mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 2, eig = [0 0]
+      uncontrollable & unobservable (nc,no)    dim 1, eig = 0
+    stabilizable: no (marginal modes present)   detectable: no (marginal modes present)
+
+  (iii) plant + constant target-disturbance states [dv_t; w_t]
+    n = 5, inputs = 2, outputs = 2 (MIMO 2x2).  rank(ctrb) = 3, rank(obsv) = 5 -> controllable: no, observable: yes
+    At lambda = +0: rank[lI-A, B] = 3 (UNCONTROLLABLE mode), rank[lI-A; C] = 5 (observable mode)
+    Kalman decomposition z = T^-1 x, ordered [co; c-no; nc-o; nc-no]; structure check (forbidden blocks) = 0.0e+00
+      controllable & observable (co)           dim 3, eig = [0 0 0]
+      uncontrollable & observable (nc,o)       dim 2, eig = [0 0]
+    stabilizable: no (marginal modes present)   detectable: yes
+
+  HOW EACH PART IS TREATED
+   - plant (i): fully controllable and observable -> no hidden modes: state feedback can place all poles, an observer can
+     estimate all states (eps is not measured but is observable through beta', the disturbances through rho').
+   - case (ii): the uncontrollable/unobservable parts are marginal (eigenvalue 0): NOT stabilizable/detectable.
+     Meaning: if the rovers stop (v0 = 0) the heading eps can no longer be inferred nor corrected: keep v0 > 0.
+   - case (iii): the 2 disturbance states are UNCONTROLLABLE by u (by nature) but OBSERVABLE. They are marginal (constant),
+     so they cannot be stabilized, and need not be: they are ESTIMATED by the observer and REJECTED by integral action
+     (internal-model principle). Without them in the observer, a constant dv_t biases the estimate and the integrator.
+
+===== S2. Conditioning of the Gramians vs a = v0/d*  (finite horizon, tolerance-scaled coordinates) =====
+  a =  0.00  rank(ctrb) 2  rank(obsv) 2   cond(Wc) 2.5e+18   cond(Wo) Inf
+  a =  0.05  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 1.3e+03   cond(Wo) 4.0e+01
+  a =  0.13  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 4.0e+02   cond(Wo) 1.4e+01
+  a =  0.25  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 2.6e+02   cond(Wo) 1.9e+01
+  a =  0.50  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 2.8e+02   cond(Wo) 5.4e+01
+  a =  1.00  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 4.9e+02   cond(Wo) 2.0e+02
+  a =  2.50  rank(ctrb) 3  rank(obsv) 3   cond(Wc) 1.8e+03   cond(Wo) 1.2e+03
+
+===== 2b. Non-unique state models, analytic trajectories (LTI and LTV), state transition matrices =====
+  Bearing channel G(s) = -(s + a)/s^2, a = 0.129 (numeric check 2.5e-15). x -> T x gives (T A T^-1, T B, C T^-1): same G(s), different state model.
+   original [beta; eps]   A = [0 0.129;0 0]              B = [-1;-1]        C = [1 0]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 0.0e+00
+   controller canonical   A = [0 1;0 0]                  B = [0;1]          C = [-0.129 -1]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 1.8e-15
+   observer canonical     A = [0 0;1 0]                  B = [-0.129;-1]    C = [0 1]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 0.0e+00
+   random similarity T    A = [0.018 0.06;-0.005 -0.018] B = [-1.5;-1.7]    C = [0.93 -0.233]
+                          rank(ctrb) 2, rank(obsv) 2, eig(A) = [0 0], max|G - G0| = 2.5e-15
+  Invariants under T: G(s), eig(A), ranks of ctrb / obsv. Not invariant: A, B, C entries, ctrb / obsv themselves, Gramians.
+  LTI: |A^3| = 0.0e+00 -> e^{At} = I + At + A^2 t^2/2 exactly (|expm - series| = 0.0e+00 at t = 2).
+       closed-form x(t) vs numerical integration (x0 = [0.3 m, 10 deg, 5 deg], u, w constant, t <= 8 s): max error 8.3e-17
+  LTV (v(t) = v0 + 0.05 t): |A(1)A(2)| = 0.0e+00 -> Phi(t,t0) = I + alpha(t,t0) e2 e3'. Checks on [1, 6] s:
+       |Phi analytic - Phi from the matrix ODE| = 0.0e+00;  group property |Phi(t1,3)Phi(3,t0) - Phi(t1,t0)| = 2.2e-16;
+       forced trajectory (variation of constants) vs ode45: 5.6e-17.  (If A(t1) and A(t2) did not commute, the full series would be needed.)
+
+===== 3. Design decisions =====
+  Controller: state feedback u = -Kx*xhat - Kz*z, z = integral of d_rho_hat.  Why:
+    * the plant is controllable, so state feedback can set the dynamics; LQR gives guaranteed margins for the state-feedback loop
+      and a single knob (Q/R) per channel; pole placement (option) lets you dictate the poles directly.
+    * O1 needs zero steady-state range error for a constant target speed offset: dv_t is a constant disturbance acting at the
+      range integrator, so integral action is required (internal model).
+  Estimator: needed because only y = [rho_hat; beta_hat] is measured, intermittently (every Tm), delayed (Td) and noisy.
+    * eps and the disturbances are unmeasured but observable -> an observer on [x; dv_t; w_t] reconstructs them.
+    * Kalman (default): the measurement noise is known (App. B variances) and varies with range -> optimal weighting.
+      Luenberger (option): pole placement, no noise model; ideal (option): true state, to see the cost of estimation.
+    * Delay: the correction is applied as Phi(Td)*L*(y - C*xhat(t-Td)): exact replay for an LTI model (needs Td <= Tm).
+  Selected here: controller = lqr, observer = kalman, disturbance states = yes.
+
+===== 4a. Controller synthesis =====
+  Integral action feasible? rank[A B; Cz 0] = 4 = n + 1 = 4 -> yes (no transmission zero at s = 0 on the range channel)
+  Augmented pair (Aa, Ba): rank(ctrb) = 4 of 4.
+  Kd (rows dv_f, w_f; cols d_rho, beta, eps, int d_rho):
+   -0.6689   -0.0000   -0.0000   -0.1077
+    0.0000   -0.4024   -0.1722    0.0000
+
+  closed-loop |eig| (discrete): 0.977 0.980 0.987 0.994 
+  K block-diagonal (range loop / bearing loop decoupled)? yes
+
+===== 4b. Observer synthesis =====
+  measurement std at d*: rho_hat 0.215 m (15.4%), beta_hat 13.63 deg
+  observable pair (Phi(Tm), Co): rank(obsv) = 5 of 5
+  observer error poles, |z| per measurement: 0.781 0.781 0.843 0.917 0.917 
+  (compare with the controller: the observer should be faster, but not so fast that it amplifies measurement noise)
+  innovation gate: nu'*inv(S)*nu <= 9.21 (chi2, 2 dof), S inflated x1, sqrt(diag(S)) = [0.276 m, 16.18 deg]; larger innovations are clipped (not discarded), only near lock
+
+===== 4c. Robustness O5 (revised): state-feedback loop at the plant input, actuator lags, information delay T_eff (Pade) =====
+  T_eff = 0.525 s. O5 (revised): delay margin beyond T_eff >= 0.53 s and balanced disk margin >= 0.50 per loop.
+6 states removed.
+  range    PM  46.4 deg @ 0.69 rad/s, GM  10.2 dB | delay margin 1.18 s beyond T_eff, disk alpha 0.77 (+-7.1 dB, +-42 deg) -> PASS
+6 states removed.
+  bearing  PM  58.6 deg @ 0.59 rad/s, GM  12.4 dB | delay margin 1.74 s beyond T_eff, disk alpha 1.00 (+-9.5 dB, +-53 deg) -> PASS
+  MIMO check: peak sensitivity max sigma(S) = 1.70 (4.6 dB); loop coupling max|Lij|/|Lii| = 4.4e-16 (0 => loop-at-a-time margins exact)
+
+===== 4d. Lyapunov and BIBO characterisation =====
+  open loop: for a > 0, A has a nontrivial zero Jordan block -> Lyapunov UNSTABLE; G(s) has poles at s = 0 -> not BIBO stable.
+  continuous loop: Acl'P + P Acl = -I -> P = P' > 0 (eig 0.793 .. 10.6): V = x'Px decreases along trajectories -> asymptotically stable (max Re(eig) = -0.112)
+  discrete loop (Ts): Acl'P Acl - P = -I -> P > 0 (eig 16.4 .. 212): asymptotically stable (spectral radius 0.994)
+  separation principle: with the exact Phi(Td) replay the observer error obeys e+ = Phi_m (I - L Co) e independently of K, so spec(loop) =
+    spec(Acl) U spec(observer) for the LTI loop. It is lost with saturation, actuator lags (not in the observer) and the nonlinear plant: see S3.
+
+===== 4e. MIMO pole placement: non-uniqueness and partial controllability =====
+  (i) same poles [-0.3 -0.3 -0.42], two different gains (rows dv_f, w_f; cols d_rho, beta, eps):
+      per-channel (decoupled) K = [-0.3 0 0;0 -0.98 0.26]   |K|_F = 1.06, cond(V) = 22.9, eig = [-0.42 -0.3 -0.3]
+      full-MIMO place()         K = [-0.3 0 0;0 -0.98 0.26]   |K|_F = 1.06, cond(V) = 22.9, eig = [-0.42 -0.3 -0.3]
+      -> with m = 2 inputs K is not unique: the poles can be assigned to different channels and the eigenvectors are free. place() chose its own
+         channel assignment and eigenvectors; the per-channel design fixes both (range gets -0.3, bearing gets [-0.3 -0.42]) and keeps the loops readable.
+  (ii) v0 = 0: controllable subspace has dimension 2 of 3 (Kalman coordinates, dims [co c-no nc-o nc-no] = [2 0 0 1]).
+       Placed [-0.3 -0.48] on it; closed-loop eig(A - B K) = [-0.48 -0.3 0] -> the uncontrollable mode (eps, a = 0) stays at 0:
+       not stabilizable, which is why the controller needs v0 > 0.
+
+===== S1. Linear vs nonlinear model =====
+  max |numeric Jacobian - (A,B,E)| = 1.00e-12
+  normalized RMS error, nonlinear plant vs LTI model under the same discrete state feedback (offsets = scale * base):
+    scale 0.25 (d_rho0 0.07 m, beta0 5 deg, eps0 5 deg): d_rho 0.009  beta 0.030  eps 0.055
+    scale 0.50 (d_rho0 0.15 m, beta0 10 deg, eps0 10 deg): d_rho 0.023  beta 0.060  eps 0.110
+    scale 1.00 (d_rho0 0.30 m, beta0 20 deg, eps0 20 deg): d_rho 0.061  beta 0.119  eps 0.220
+    scale 1.50 (d_rho0 0.45 m, beta0 30 deg, eps0 30 deg): d_rho 0.119  beta 0.180  eps 0.333
+    scale 2.00 (d_rho0 0.60 m, beta0 40 deg, eps0 40 deg): d_rho 0.199  beta 0.243  eps 0.453
+
+===== S3. Closed loop: nonlinear plant + acoustic sensor model + delays + observer + controller =====
+  demo run (start 0.50 m too far, 10 deg bearing, target +0.03 m/s): settling Inf s, overshoot 0.0 %, RMS beta 0.97 deg, yss 909.1 mm
+  demo run: gate clipped 0 of 120 valid samples; watchdog stopped the follower for 0.0 s; min range 1.900 m (rho_safe 0.400 m)
+
+  transient, no disturbance (O3), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     6.804 +-  3.106   worst  10.752
+    RMS beta, last 10 s [deg]            2.438 +-  0.515   worst   3.322
+    steady-state range error [m]         0.012 +-  0.016   worst   0.035
+    min range [m]                        1.363 +-  0.017   worst   1.326
+    runs with min range < rho_safe     0 of 10
+
+  constant target speed offset (O1), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     8.434 +-  0.000   worst   8.434
+    RMS beta, last 10 s [deg]            2.141 +-  0.650   worst   3.244
+    steady-state range error [m]         0.198 +-  0.258   worst   0.607
+    min range [m]                        1.384 +-  0.099   worst   1.292
+    runs with min range < rho_safe     0 of 10
+
+  stress: reflections 15%, drops 20%, period jitter +-20%, speed offset (gate ON), 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    12.701 +- 16.275   worst  40.817
+    RMS beta, last 10 s [deg]            8.739 +-  3.121   worst  14.413
+    steady-state range error [m]         0.358 +-  0.522   worst   1.239
+    min range [m]                        1.459 +-  0.269   worst   1.238
+    runs with min range < rho_safe     0 of 10
+
+  same stress, gate OFF, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    12.602 +- 16.240   worst  40.817
+    RMS beta, last 10 s [deg]            8.791 +-  3.171   worst  14.423
+    steady-state range error [m]         0.359 +-  0.523   worst   1.245
+    min range [m]                        1.460 +-  0.268   worst   1.238
+    runs with min range < rho_safe     0 of 10
+
+  multipath at the horn12 target (fringe 0.07, room bias 10 deg), speed offset, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)    13.790 +- 23.885   worst  41.370
+    RMS beta, last 10 s [deg]           13.648 +-  7.244   worst  29.353
+    steady-state range error [m]         0.435 +-  0.477   worst   1.069
+    min range [m]                        1.438 +-  0.226   worst   1.241
+    runs with min range < rho_safe     0 of 10
+
+  multipath at the s1 level (fringe 0.144, room bias 23 deg), speed offset, 10 runs (mean +- std, worst)
+    2% settling [s]                        Inf +-    NaN   worst     Inf
+    overshoot [%] (|d_rho0|>=0.25 m)     0.000 +-  0.000   worst   0.000
+    RMS beta, last 10 s [deg]           32.248 +- 11.165   worst  44.838
+    steady-state range error [m]         1.439 +-  0.801   worst   2.856
+    min range [m]                        1.623 +-  0.200   worst   1.333
+    runs with min range < rho_safe     0 of 10
+
+saved Runs\2026-11-30\20261130T062859_matlab_phase_e\gains.json (controller and observer matrices)
+
+===== S4. Simulink implementation check (Matlab/acoustic_pursuit_loop.slx) against the reference simulation =====
+  noise-free: Simulink vs reference simulation: max |range diff| 0.0019 m, max |bearing diff| 0.238 deg over 40 s
+  with measured noise + horn12-target multipath: last-10-s range error +0.049 m, bearing RMS 23.9 deg
+
+===== C. Chapter 6 results (LQR / LQI / LQE / LQG), continuous-time design model =====
+  LQI (lqi):  K = [Kx | Kz] =
+   -0.6776   -0.0000    0.0000    0.1095
+    0.0000   -0.4082   -0.1734   -0.0000
+
+  ARE solution P = S (symmetric, positive definite: eig [1.374 2.984 7.412 17.421])
+  closed-loop poles: [-0.112 -0.266 -0.411 -0.47]
+  C1 effect of R (lecture slides 18-21):
+    R x 0.1 (aggressive)     K = [-1.759 0 0 0.346;0 -1.291 -0.342 0]   peak |dv| 0.53 m/s, peak |w| 0.34 rad/s
+    R (design)               K = [-0.678 0 0 0.11;0 -0.408 -0.173 0]   peak |dv| 0.20 m/s, peak |w| 0.11 rad/s
+    R x 10 (conservative)    K = [-0.305 0 0 0.035;0 -0.129 -0.109 0]   peak |dv| 0.09 m/s, peak |w| 0.03 rad/s
+  C3 LQR K = [-0.49 0 0;0 -0.408 -0.173]: steady range error under dv_t = 0.05 m/s: 0.102 m (analytic dv_t/|k_e| = 0.102 m); LQI: 3.1e-05 m
+  C4 LQE (lqe, continuous, G = I, W = diag(observer_qw), V = diag(sigma^2) Tm): Kalman gain rows [d_rho beta eps dv_t w_t]
+    V x 0.01 (trusts the sensor)   Ke = [3.75 0;0 2.579;0 10.757;4.762 0;0 2.787]
+    V (measured noise)             Ke = [0.999 0;0 0.7;0 1.753;0.476 0;0 0.279]
+    V x 100 (trusts the model)     Ke = [0.309 0;0 0.307;0 0.366;0.048 0;0 0.028]
+    V x 0.01 (trusts the sensor)   RMS estimate error: d_rho 0.202 m, beta 11.5 deg, eps 44.9 deg
+    V (measured noise)             RMS estimate error: d_rho 0.105 m, beta 8.9 deg, eps 21.5 deg
+    V x 100 (trusts the model)     RMS estimate error: d_rho 0.068 m, beta 4.9 deg, eps 6.8 deg
+    RMS-optimal V scale for this target (eps): 316 x the measured noise (W = observer_qw assumes faster manoeuvres)
+  C5 separation: controller poles [-0.112 -0.266 -0.411 -0.47] (continuous) U observer |z| per Tm [0.778 0.778 0.916 0.916 0.84]
+
+===== D. Design figures 1, 2, 3, 7 (T_eff = 0.494 s from the measured timing, horn offset 0.13 m) =====
+  fig 1: at v0 = 0.18 m/s ranks 3 / 3, lambda_min(Wc) = 0.089, lambda_min(Wo) = 0.422; at v0 = 0 ranks 2 / 2
+  fig 2: LQI        range: wc 0.68 rad/s, PM 47.8 deg, delay margin 1.23 s, disk 0.81 | bearing: wc 0.60, PM 59.6, DM 1.72 s, disk 1.01
+         placement  range: wc 0.75 rad/s, PM 44.8 deg, delay margin 1.05 s, disk 0.74 | bearing: wc 0.73, PM 49.7, DM 1.20 s, disk 0.85
+  fig 3: LQI poles [-0.505 -0.411 -0.266 -0.104] 1/s; placement [-0.45 -0.42 -0.3 -0.3]; observer [-0.506+0.478i -0.506-0.478i -0.177+0.27i -0.177-0.27i -0.35] (|z| per Tm [0.783 0.783 0.844 0.918 0.918])
+  fig 7: legacy fixed (0.8 / 1.0)             range PM 57 deg, GM 9.8 dB, DM 1.26 s | worst bearing PM 41.8 deg at rho 1.26 m, min GM 7.1 dB, min DM 0.68 s | O5 (lags x1 / x1.5) no / no
+  fig 7: pole placement, lambda_beta = 0.60   range PM 53 deg, GM 8.8 dB, DM 1.05 s | worst bearing PM 50.1 deg at rho 1.23 m, min GM 10.3 dB, min DM 1.18 s | O5 (lags x1 / x1.5) yes / yes
+  fig 7: scheduled LQR, lambda_beta = 0.60    range PM 53 deg, GM 8.8 dB, DM 1.05 s | worst bearing PM 48.3 deg at rho 1.23 m, min GM 9.4 dB, min DM 1.02 s | O5 (lags x1 / x1.5) yes / yes
+  design rule: largest LQR bearing rate meeting O5 along the approach (lags x1 and x1.5) = 0.60 (config 0.60)

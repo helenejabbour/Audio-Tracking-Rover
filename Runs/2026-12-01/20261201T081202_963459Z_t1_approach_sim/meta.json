@@ -1,0 +1,58 @@
+{
+  "config": "C:\\Users\\Admin\\Projects\\Audio-Tracking-Rover\\Runs\\2026-11-28\\20261128T184505_380602Z_phase_e\\config.json",
+  "seeds": [
+    3000,
+    3047
+  ],
+  "levels": [
+    "none",
+    "s1 measured"
+  ],
+  "start_m": 1.75,
+  "standoff_m": 1.0,
+  "tolerance_m": 0.2,
+  "clearance_m": 0.4,
+  "horn_offset_m": 0.13,
+  "approach_design": {
+    "range_rate": 0.9,
+    "bearing_rate": 0.6
+  },
+  "max_speed": 0.20288070806272374,
+  "wheelbase": 0.138,
+  "dt": 0.05,
+  "laws": {
+    "lqi": "scheduled LQR, k_beta = (a + sqrt(a^2 + g^2 lambda_b^2))/g",
+    "place": "pole placement, k_beta = (a + lambda_b)/g",
+    "open_loop": "timed drive, v_cmd 0.1 m/s for 7.50 s, omega_cmd = 0, no sensing; measured plant errors",
+    "open_loop_ideal": "same timed drive, ideal plant (scale 1, no yaw drift)"
+  },
+  "open_loop_plant": {
+    "open_loop": {
+      "scale": [
+        0.88,
+        0.96
+      ],
+      "drift_dps": [
+        1.0,
+        4.0
+      ]
+    },
+    "open_loop_ideal": {
+      "scale": [
+        1.0,
+        1.0
+      ],
+      "drift_dps": [
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "open_loop_speed": 0.1,
+  "success": {
+    "lqi|none": "48/48",
+    "place|none": "48/48",
+    "lqi|s1 measured": "34/48",
+    "place|s1 measured": "30/48"
+  }
+}

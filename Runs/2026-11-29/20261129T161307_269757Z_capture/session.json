@@ -1,0 +1,12 @@
+{
+  "port": "/dev/ttyUSB0",
+  "label": "bcal_r1.2_b0_p0",
+  "rho": 1.2,
+  "beta": 0.0,
+  "phi": 0.0,
+  "delta": 50,
+  "settle_ms": 40,
+  "duration": 20.0,
+  "notes": "bearing recal 29 Nov: body yaw x horn angle",
+  "config": "/home/pi/rover1_trial.json"
+}

@@ -3,7 +3,7 @@
     python3 Tools/bcal_sets.py CAPTURE...               # table, missing poses, quality flags
     python3 Tools/bcal_sets.py --set fit CAPTURE...     # one folder per line, for $(...) substitution
 
-Sets (Local/Docs/BEARING_RECAL_PROTOCOL.md):
+Sets (bearing recalibration protocol, 29 Nov):
   fold      captures with |beta - phi_c| > --max-e (default 40 deg): shows where the amplitude ratio folds
   validate  1.0 m captures with |beta| = 20 deg inside that span, held out of the fit: the Tier 1b gate
             (body-yaw interpolation between the fitted 0 and +-40 deg)

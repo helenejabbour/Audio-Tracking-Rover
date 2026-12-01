@@ -1,4 +1,4 @@
-"""Build the Tier 1b trial config (pre-registered in Local/Docs/NEXT_STEPS_SHORT.md, "Tier 1b").
+"""Build the Tier 1b trial config (pre-registered before the 29 Nov Tier 1b session).
 
     python3 Tools/make_tier1b_config.py --base BASE.json --odometry-scale 0.78 --out /home/pi/rover1_tier1b.json
 
