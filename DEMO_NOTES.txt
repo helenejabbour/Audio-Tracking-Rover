@@ -1,6 +1,5 @@
 DEMO NOTES:
-
-1) cd ~/Audio-Tracking-Rover-main (NOT Audio-Tracking-Rover)
+1) when ssh-ed into rover1, cd ~/Audio-Tracking-Rover-main (NOT Audio-Tracking-Rover)
 2) scan to check no clipping, detection is working, etc: python3 -m rover.demo scan --n 4 
 3) python3 -m rover.demo run
 4) python3 -m rover.demo run --follow 
