@@ -1,0 +1,698 @@
+"""Demo mode: stop, listen, turn, drive. Seek a beacon placed anywhere in front and stop close to it.
+
+Each cycle the rover stands still while the horn sweeps -60..+60 deg (firmware dither 10 deg around
+the centres -50..+50). A quadratic fit of ln A against horn angle gives the bearing (vertex) and the
+loudness at that bearing. Loudness against two calibration points gives a rough range. The rover then
+turns (full-lock arc, forward when far, reverse when close) or drives a pursuit arc a fraction of the way
+in, stops, and listens again. It arrives when the loudness reaches the level recorded at the stop
+distance. Sensing errors (room reflections, range-law error) are corrected by the next scan.
+
+Firmware: unchanged esp32_acoustic_v2 (commands P, D, S). Motors: SunFounder picar via
+rover.hardware.open_picar. Steering/speed tables come from the base config (Config/measured_config.json).
+Calibration values are stored in Config/demo_cal.json.
+
+  python3 -m rover.demo horn                      # hold the horn at 0 deg to line it up
+  python3 -m rover.demo wheels                    # steering sign check, wheels straight at the end
+  python3 -m rover.demo drive-test --seconds 2    # measure m/s at the drive PWM
+  python3 -m rover.demo scan --n 3                # stationary scans, bearing + loudness
+  python3 -m rover.demo calib-stop --distance 0.30  # speaker dead ahead: stop loudness + horn zero
+  python3 -m rover.demo calib-zero                # (optional) horn zero only
+  python3 -m rover.demo calib-far --distance 1.00
+  python3 -m rover.demo run --dry                 # scans and decisions, no motion
+  python3 -m rover.demo run                       # the demo
+"""
+import argparse
+import csv
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+CAL_PATH = ROOT/'Config'/'demo_cal.json'
+BASE_CONFIG = ROOT/'Config'/'measured_config.json'
+
+DEFAULTS = {
+    'scan_delta_deg': 10.,                          # firmware dither during a sweep
+    'scan_centers_deg': [-50., -30., -10., 10., 30., 50.],   # captures at -60..+60 every 20 deg
+    'settle_ms': 300,                               # servo settle before each capture; shorter settles clip (servo current spikes)
+    'horn_zero_deg': 0.,                            # scan bearing that means "dead ahead" (calib-zero)
+    'd_stop_m': 0.30,                               # horn pivot to speaker centre at the stop (calib-stop)
+    'A_stop': None,                                 # scan loudness at d_stop (calib-stop)
+    'd_far_m': None, 'A_far': None,                 # second range point (calib-far)
+    'range_exponent': 1.0,                          # A ~ rho^-n, from calib-stop + calib-far
+    'drive_pwm': 50,                                # back-wheel PWM for every move
+    'speed_fwd_mps': None, 'speed_rev_mps': None,   # measured floor speed at drive_pwm (drive-test)
+    'steer_max_deg': 35.,                           # full lock used for turns (table goes to 45)
+    'steer_trim_deg': 0.,                           # added to every wheel command; + = left (drive-test --steer)
+    'reverse_turn_within_m': 1.0,                   # big corrections inside this range are reverse-turns
+    'horn_offset_m': 0.13,                          # horn pivot ahead of the rear axle
+    'step_frac': 0.6,                               # drive this fraction of (rho_hat - d_stop)
+    'min_step_m': 0.05, 'max_step_m': 0.35,
+    'turn_threshold_deg': 25.,                      # |bearing| above this -> turn manoeuvre
+    'turn_frac': 0.8,                               # turn this fraction of the bearing
+    'max_turn_deg': 60.,
+    'close_m': 0.60,                                # inside this, turns are made in reverse
+    'arrive_max_bearing_deg': 35.,
+    'arrive_frac': 0.9,                             # stop at this fraction of A_stop (noise + overshoot margin)
+    'close_turn_threshold_deg': 15.,                # inside close_m, smaller heading errors are fixed in reverse
+    'arrive_scans': 1,                              # consecutive loud scans needed to stop
+    'clip_arrive_frac': 0.3,                        # this share of clipped pairs = too loud = arrived
+    'min_captures': 8,
+    'max_cycles': 40, 'max_travel_m': 4.0,
+    'follow_resume_frac': 0.6,                      # follow mode: resume when loudness < this x A_stop
+    'servo_wait_s': 0.3, 'stop_wait_s': 0.4,
+}
+
+
+# ------------------------------------------------------------------ configuration
+
+def load_cal(path=CAL_PATH):
+    cfg = dict(DEFAULTS)
+    p = Path(path)
+    if p.is_file():
+        cfg.update(json.loads(p.read_text(encoding='utf-8')))
+    return cfg
+
+
+def save_cal(updates, path=CAL_PATH):
+    p = Path(path)
+    stored = json.loads(p.read_text(encoding='utf-8')) if p.is_file() else {}
+    stored.update(updates)
+    stored['updated_local'] = time.strftime('%Y-%m-%d %H:%M:%S')
+    p.write_text(json.dumps(stored, indent=2), encoding='utf-8')
+    print(f'saved {", ".join(f"{k}={v}" for k, v in updates.items())} -> {p}')
+
+
+def load_base(path=BASE_CONFIG):
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def table_speed(base, pwm):
+    table = np.asarray(base['hardware']['speed_table'], float)
+    return float(np.interp(pwm, table[:, 1], table[:, 0]))
+
+
+def drive_speeds(cfg, base):
+    """Floor speed at drive_pwm. Uncalibrated: the speed table times the 29 Nov floor ratio (~0.75)."""
+    guess = .75*table_speed(base, cfg['drive_pwm'])
+    fwd = cfg['speed_fwd_mps'] or guess
+    rev = cfg['speed_rev_mps'] or fwd
+    return fwd, rev
+
+
+# ------------------------------------------------------------------ ESP32 link
+
+class Esp:
+    """esp32_acoustic_v2 over USB. Every R2 line reports the angles actually used, so pairs are
+    classified by the angles they report, never by when a command was sent."""
+
+    def __init__(self, port, settle_ms=80):
+        from .link import open_link
+        self.ser, _ = open_link(port, f'D1\nP0\nS{int(settle_ms)}')
+        self.ser.timeout = .05
+        self.buffer = b''
+
+    def send(self, text):
+        self.ser.write((text.strip()+'\n').encode('ascii'))
+
+    def set(self, center=None, delta=None):
+        # D before P: the firmware clamps P with the current dither.
+        if delta is not None:
+            self.send(f'D{delta:g}')
+        if center is not None:
+            self.send(f'P{center:g}')
+
+    def flush(self):
+        """Drop pairs queued while the rover was driving (captured in motion, with motor noise)."""
+        self.ser.reset_input_buffer()
+        self.buffer = b''
+
+    def read_pair(self, timeout=2.5):
+        from .sensing import parse_v2
+        end = time.monotonic()+timeout
+        while time.monotonic() < end:
+            self.buffer += self.ser.read(self.ser.in_waiting or 1)
+            while b'\n' in self.buffer:
+                raw, self.buffer = self.buffer.split(b'\n', 1)
+                text = raw.decode('ascii', errors='replace').strip()
+                if not text.startswith('R2,'):
+                    continue
+                f = parse_v2(text)
+                if f is None:
+                    continue
+                seq, tm, tp, te, pm, pp, am, ap, nm, np_, ppm, ppp, flags = f
+                return {'seq': seq, 'phi_m': pm, 'phi_p': pp, 'Am': am, 'Ap': ap, 'Nm': nm, 'Np': np_,
+                        'pp_m': ppm, 'pp_p': ppp, 'flags': flags}
+        return None
+
+    def close(self):
+        try:
+            self.set(center=0., delta=1.)
+        finally:
+            self.ser.close()
+
+
+# ------------------------------------------------------------------ motors
+
+class Car:
+    """Open-loop moves: steer, wait for the servo, drive for distance/speed seconds, stop."""
+
+    def __init__(self, cfg, base, dry=False):
+        self.cfg, self.base, self.dry = cfg, base, dry
+        self.front = self.back = None
+        if not dry:
+            from .hardware import open_picar
+            self.front, self.back = open_picar(base['hardware']['picar_database'])
+        self.steer(0.)
+
+    def servo(self, steer_deg):
+        table = np.asarray(self.base['hardware']['steering_table'], float)
+        lim = float(table[-1, 0])
+        angle = steer_deg+self.cfg.get('steer_trim_deg', 0.)
+        return int(round(np.interp(float(np.clip(angle, -lim, lim)), table[:, 0], table[:, 1])))
+
+    def steer(self, steer_deg):
+        if self.front is not None:
+            self.front.turn(self.servo(steer_deg))
+
+    def stop(self):
+        if self.back is not None:
+            self.back.speed = 0
+            self.back.stop()
+
+    def move(self, distance_m, steer_deg, reverse=False):
+        fwd, rev = drive_speeds(self.cfg, self.base)
+        seconds = abs(distance_m)/(rev if reverse else fwd)
+        if self.dry:
+            return seconds
+        try:
+            self.steer(steer_deg)
+            time.sleep(self.cfg['servo_wait_s'])
+            if reverse:
+                self.back.backward()
+            else:
+                self.back.forward()
+            self.back.speed = int(self.cfg['drive_pwm'])
+            time.sleep(seconds)
+        finally:
+            self.stop()
+        time.sleep(self.cfg['stop_wait_s'])
+        return seconds
+
+    def close(self):
+        self.stop()
+        self.steer(0.)
+
+
+# ------------------------------------------------------------------ sensing
+
+def quality_ok(flags):
+    return (int(flags) & 0b0111) == 1
+
+
+def scan(esp, cfg, reverse=False, timeout_per_pair=2.5):
+    """One sweep. Returns (captures [(phi, A)], stats). Two pairs per centre (the one after the command
+    and the one already in flight), so every interior angle gets four captures."""
+    delta = float(cfg['scan_delta_deg'])
+    # Sweep symmetric about the chassis axis: shift by the horn zero, inside the firmware span [-80, +70].
+    centers = [float(np.clip(round(c+cfg['horn_zero_deg']), -80+delta, 70-delta)) for c in cfg['scan_centers_deg']]
+    centers = list(dict.fromkeys(centers))
+    if reverse:
+        centers = centers[::-1]
+    esp.flush()
+    esp.set(delta=delta, center=centers[0])
+    caps, stats = [], {'pairs': 0, 'valid': 0, 'clipped': 0, 'max_pp': 0, 'timeouts': 0}
+    idx, remaining_after_last = 0, None
+    started = False
+    skip = 1          # the pair in flight when the command went out may have started while moving
+    while True:
+        pair = esp.read_pair(timeout_per_pair)
+        if pair is not None and skip:
+            skip -= 1
+            continue
+        if pair is None:
+            stats['timeouts'] += 1
+            if stats['timeouts'] >= 3:
+                break
+            esp.set(delta=delta, center=centers[min(idx, len(centers)-1)])
+            continue
+        center, half = (pair['phi_m']+pair['phi_p'])/2, (pair['phi_p']-pair['phi_m'])/2
+        if abs(half-delta) > .6:
+            continue                      # pair started before the sweep command
+        if not started:
+            if abs(center-centers[0]) > .6:
+                continue
+            started = True
+        stats['pairs'] += 1
+        stats['max_pp'] = max(stats['max_pp'], pair['pp_m'], pair['pp_p'])
+        if pair['flags'] & 2:
+            stats['clipped'] += 1
+        if quality_ok(pair['flags']):
+            stats['valid'] += 1
+            caps += [(pair['phi_m'], pair['Am']), (pair['phi_p'], pair['Ap'])]
+        if remaining_after_last is not None:
+            remaining_after_last -= 1
+            if remaining_after_last <= 0:
+                break
+            continue
+        if idx < len(centers) and abs(center-centers[idx]) <= .6:
+            idx += 1
+            if idx < len(centers):
+                esp.set(center=centers[idx])
+            else:
+                remaining_after_last = 1  # the in-flight pair at the last centre
+    return caps, stats
+
+
+def analyze(caps, cfg, stats=None):
+    """Bearing (deg, + = left, relative to the chassis axis) and loudness from one sweep.
+
+    ln A(phi) ~ c0 + c1 x + c2 x^2 with x = phi/60, fitted by least squares on the per-angle means.
+    The vertex is the bearing; a fit with no maximum inside the sweep points to its louder edge."""
+    stats = stats or {}
+    out = {'ok': False, 'n': len(caps), 'edge': False, 'beta': 0., 'A': 0., 'clip_frac': 0., 'profile': {}}
+    if stats.get('pairs'):
+        out['clip_frac'] = stats['clipped']/stats['pairs']
+    good = [(p, a) for p, a in caps if a > 0]
+    if len(good) < cfg['min_captures']:
+        out['reason'] = 'too_few_captures'
+        return out
+    angles = sorted({round(p) for p, _ in good})
+    if len(angles) < 4:
+        out['reason'] = 'too_few_angles'
+        return out
+    means, counts = [], []
+    for ang in angles:
+        vals = [math.log(a) for p, a in good if round(p) == ang]
+        means.append(float(np.mean(vals)))
+        counts.append(len(vals))
+        out['profile'][ang] = float(np.exp(np.mean(vals)))
+    x = np.asarray(angles, float)/60.
+    y = np.asarray(means)
+    w = np.sqrt(np.asarray(counts, float))
+    X = np.column_stack([np.ones_like(x), x, x*x])
+    c0, c1, c2 = np.linalg.lstsq(X*w[:, None], y*w, rcond=None)[0]
+    lo, hi = x.min(), x.max()
+    if c2 < -1e-3:
+        xv = -c1/(2*c2)
+        edge = xv < lo-.05 or xv > hi+.05
+        xv = float(np.clip(xv, lo-1/3, hi+1/3))   # at most 20 deg beyond the swept edge
+    else:
+        xv = hi if c1 > 0 else lo                   # no maximum: the beacon is past the louder edge
+        edge = True
+        xv = xv+(1/6 if c1 > 0 else -1/6)
+    xa = float(np.clip(xv, lo, hi))
+    out.update(ok=True, edge=bool(edge), beta_scan=60.*xv,
+               beta=60.*xv-cfg['horn_zero_deg'],
+               A=float(np.exp(c0+c1*xa+c2*xa*xa)), A_max=float(max(out['profile'].values())),
+               contrast=float(max(out['profile'].values())/min(out['profile'].values())))
+    return out
+
+
+def rho_hat(cfg, A):
+    if not cfg.get('A_stop') or A <= 0:
+        return float('nan')
+    return cfg['d_stop_m']*(cfg['A_stop']/A)**(1./cfg['range_exponent'])
+
+
+# ------------------------------------------------------------------ decision
+
+def decide(s, cfg, state):
+    """Next action from one analysed scan. state carries 'loud' (consecutive loud scans)."""
+    beta = s['beta']
+    r = rho_hat(cfg, s['A'])
+    loud = s['A'] >= cfg['arrive_frac']*cfg['A_stop'] or s['clip_frac'] >= cfg['clip_arrive_frac']
+    state['loud'] = state.get('loud', 0)+1 if loud else 0
+    L = cfg.get('wheelbase_m', .138)
+    turn_radius = L/math.tan(math.radians(cfg['steer_max_deg']))
+    if loud and abs(beta) <= cfg['arrive_max_bearing_deg']:
+        if state['loud'] >= cfg['arrive_scans']:
+            return {'kind': 'arrive', 'rho': r}
+        return {'kind': 'wait', 'rho': r}
+    # Target position seen from the rear axle (the point the car turns about).
+    rr = r if math.isfinite(r) else 1.0
+    xt = cfg['horn_offset_m']+rr*math.cos(math.radians(beta))
+    yt = rr*math.sin(math.radians(beta))
+    beta_axle = math.degrees(math.atan2(yt, xt))
+    close = loud or rr <= cfg['close_m']
+    threshold = cfg['close_turn_threshold_deg'] if close else cfg['turn_threshold_deg']
+    if abs(beta_axle) > threshold or s['edge']:
+        turn = min(cfg['max_turn_deg'], cfg['turn_frac']*abs(beta_axle))
+        if s['edge']:
+            turn = max(turn, 40.)
+        arc = math.radians(turn)*turn_radius
+        side = 1. if beta_axle > 0 else -1.
+        # A forward full-lock turn near the beacon can orbit it (the real turning circle is wider than
+        # the nominal one): if the last forward turn did not cut the bearing by 10 deg, reverse instead.
+        last = state.get('last_act')
+        orbit = (last is not None and last['kind'] == 'turn' and not last['reverse']
+                 and abs(beta) > abs(state.get('last_beta', 0.))-10.)
+        if close or rr <= cfg['reverse_turn_within_m'] or orbit:
+            # Reversing with the wheels turned the other way swings the nose toward the beacon
+            # and opens the distance: the three-point-turn half that cannot overshoot.
+            return {'kind': 'turn', 'reverse': True, 'steer': -side*cfg['steer_max_deg'], 'dist': arc,
+                    'rho': r, 'turn_deg': side*turn}
+        return {'kind': 'turn', 'reverse': False, 'steer': side*cfg['steer_max_deg'], 'dist': arc,
+                'rho': r, 'turn_deg': side*turn}
+    # Pursuit arc through the beacon (curvature 2y/R^2), driven part of the way.
+    R2 = xt*xt+yt*yt
+    steer = math.degrees(math.atan(L*2*yt/R2))
+    steer = float(np.clip(steer, -cfg['steer_max_deg'], cfg['steer_max_deg']))
+    gap = rr-cfg['d_stop_m']
+    step = float(np.clip(cfg['step_frac']*gap, cfg['min_step_m'], cfg['max_step_m']))
+    return {'kind': 'drive', 'reverse': False, 'steer': steer, 'dist': step, 'rho': r}
+
+
+# ------------------------------------------------------------------ display
+
+def bar_profile(profile, beta_scan=None, width=28):
+    if not profile:
+        return ''
+    top = max(profile.values())
+    bottom = min(profile.values())
+    lines = []
+    for ang in sorted(profile, reverse=True):            # left (+) at the top
+        frac = (profile[ang]-bottom)/(top-bottom) if top > bottom else 1.
+        mark = ' <' if beta_scan is not None and abs(ang-beta_scan) <= 10 else ''
+        lines.append(f'   {ang:+4.0f} deg |{"#"*int(round(4+frac*(width-4))):<{width}}| {profile[ang]:6.1f}{mark}')
+    return '\n'.join(lines)
+
+
+def describe(s, cfg):
+    if not s['ok']:
+        return f"no usable sweep ({s.get('reason')}, {s['n']} captures, clip {100*s['clip_frac']:.0f} %)"
+    side = 'left' if s['beta'] > 2 else 'right' if s['beta'] < -2 else 'ahead'
+    r = rho_hat(cfg, s['A'])
+    rtxt = f'~{r:.2f} m' if math.isfinite(r) else 'range uncalibrated'
+    return (f"bearing {s['beta']:+5.1f} deg ({side}){' [past sweep edge]' if s['edge'] else ''}, "
+            f"loudness {s['A']:.1f} -> {rtxt}, contrast {s['contrast']:.2f}, clip {100*s['clip_frac']:.0f} %")
+
+
+# ------------------------------------------------------------------ run loop
+
+def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None):
+    """Main loop; returns a summary dict. esp/car may be the real classes or simulator stand-ins."""
+    state = {'loud': 0}
+    reverse_sweep, lost, travel, cycles = False, 0, 0., 0
+    arrived = False
+    result = {'outcome': 'max_cycles'}
+    max_cycles = max_cycles or (10**9 if follow else cfg['max_cycles'])
+    while cycles < max_cycles:
+        cycles += 1
+        caps, stats = scan(esp, cfg, reverse=reverse_sweep)
+        reverse_sweep = not reverse_sweep
+        s = analyze(caps, cfg, stats)
+        say(f'[scan {cycles:2d}] {describe(s, cfg)}')
+        if not s['ok']:
+            if stats['pairs'] and stats['clipped']/stats['pairs'] >= cfg['clip_arrive_frac']:
+                s.update(ok=True, beta=0., A=float('inf'), edge=False, beta_scan=cfg['horn_zero_deg'])
+            else:
+                lost += 1
+                if log:
+                    log({'cycle': cycles, 'kind': 'no_signal', **stats})
+                if lost >= 3:
+                    result = {'outcome': 'no_signal'}
+                    break
+                continue
+        lost = 0
+        if arrived:
+            if s['A'] < cfg['follow_resume_frac']*cfg['A_stop']:
+                state['quiet'] = state.get('quiet', 0)+1
+            else:
+                state['quiet'] = 0
+            esp.set(delta=1., center=float(np.clip(s['beta_scan'], -60, 60)))
+            if state['quiet'] >= 2:
+                say('  beacon moved away: following again')
+                arrived, state['loud'], travel = False, 0, 0.
+            else:
+                if not getattr(esp, 'simulated', False):
+                    time.sleep(.5)
+                continue
+        act = decide(s, cfg, state)
+        state['last_act'], state['last_beta'] = act, s['beta']
+        if log:
+            log({'cycle': cycles, **{k: v for k, v in s.items() if k != 'profile'}, **stats,
+                 **{f'act_{k}': v for k, v in act.items()}})
+        if act['kind'] == 'arrive':
+            esp.set(delta=1., center=float(np.clip(s['beta_scan'], -60, 60)))   # horn looks at the beacon
+            say(f"  ARRIVED: loudness {s['A']:.1f} >= {cfg['arrive_frac']*cfg['A_stop']:.1f} (stop level), "
+                f"bearing {s['beta']:+.0f} deg. Horn now points at the beacon.")
+            result = {'outcome': 'arrived', 'cycles': cycles, 'travel_m': travel}
+            arrived = True
+            if not follow:
+                break
+            continue
+        if act['kind'] == 'wait':
+            say('  loud: confirming with another scan')
+            continue
+        if travel+act['dist'] > cfg['max_travel_m']:
+            say('  travel budget used up: stopping')
+            result = {'outcome': 'travel_limit'}
+            break
+        verb = ('reverse-turn' if act['reverse'] else 'turn') if act['kind'] == 'turn' else 'drive'
+        extra = f", heading change ~{act['turn_deg']:+.0f} deg" if act['kind'] == 'turn' else ''
+        say(f"  {verb}: {act['dist']*100:.0f} cm, wheels {act['steer']:+.0f} deg{extra}")
+        car.move(act['dist'], act['steer'], reverse=act['reverse'])
+        travel += act['dist']
+    result.setdefault('cycles', cycles)
+    result.setdefault('travel_m', travel)
+    return result
+
+
+# ------------------------------------------------------------------ commands
+
+def need_hw(args):
+    try:
+        import serial  # noqa: F401
+    except ImportError:
+        raise SystemExit('pyserial missing: run on the Pi (pip install pyserial)')
+
+
+def cmd_horn(args, cfg, base):
+    need_hw(args)
+    esp = Esp(args.port, cfg['settle_ms'])
+    try:
+        angle = args.angle
+        while True:
+            esp.set(delta=1., center=angle)
+            print(f'horn held at {angle:+.0f} deg (firmware dither +-1 deg, + = left).')
+            text = input('angle in deg (e.g. 0, 30, -30), or q to quit: ').strip().lower()
+            if text in ('q', 'quit', ''):
+                break
+            try:
+                angle = float(text)
+            except ValueError:
+                print('not a number')
+    finally:
+        esp.close()
+
+
+def cmd_wheels(args, cfg, base):
+    car = Car(cfg, base, dry=False)
+    try:
+        for deg, label in [(args.steer, f'{args.steer:+.0f} deg (+ should point the wheels LEFT)'),
+                           (-args.steer, f'{-args.steer:+.0f} deg (should point RIGHT)'), (0., '0 deg (straight)')]:
+            car.steer(deg)
+            print(f'wheels at {label}: servo {car.servo(deg)}')
+            input('  press Enter for the next position...')
+    finally:
+        car.close()
+
+
+def cmd_drive_test(args, cfg, base):
+    car = Car(cfg, base, dry=False)
+    try:
+        print(f"driving {'backward' if args.reverse else 'forward'} {args.seconds:.1f} s at PWM {cfg['drive_pwm']}, "
+              f"wheels {args.steer:+.0f} deg. Mark the start position (rear axle or a wheel).")
+        input('Enter to go...')
+        car.steer(args.steer)
+        time.sleep(cfg['servo_wait_s'])
+        (car.back.backward if args.reverse else car.back.forward)()
+        car.back.speed = int(cfg['drive_pwm'])
+        time.sleep(args.seconds)
+        car.stop()
+    finally:
+        car.close()
+    text = input('distance travelled along the floor in cm (Enter to skip): ').strip()
+    if text:
+        v = float(text)/100/args.seconds
+        key = 'speed_rev_mps' if args.reverse else 'speed_fwd_mps'
+        save_cal({key: round(v, 4)}, args.cal)
+        print(f'{key} = {v:.3f} m/s (speed table guess was {.75*table_speed(base, cfg["drive_pwm"]):.3f})')
+
+
+def repeated_scans(args, cfg, n):
+    need_hw(args)
+    esp = Esp(args.port, cfg['settle_ms'])
+    results = []
+    try:
+        for i in range(n):
+            caps, stats = scan(esp, cfg, reverse=bool(i % 2))
+            s = analyze(caps, cfg, stats)
+            s['stats'] = stats
+            print(f'[scan {i+1}] {describe(s, cfg)}; pairs {stats["pairs"]}, valid {stats["valid"]}, '
+                  f'max pp {stats["max_pp"]}')
+            if args.verbose or n == 1:
+                print(bar_profile(s['profile'], s.get('beta_scan')))
+            results.append(s)
+    finally:
+        esp.close()
+    return results
+
+
+def cmd_scan(args, cfg, base):
+    repeated_scans(args, cfg, args.n)
+
+
+def summarize(results, key):
+    vals = np.array([r[key] for r in results if r['ok']])
+    if len(vals) == 0:
+        raise SystemExit('no usable scans: check the beacon, its volume and the USB port')
+    return float(np.median(vals)), float(np.std(vals)), len(vals)
+
+
+def cmd_calib_zero(args, cfg, base):
+    print('Speaker must be DEAD AHEAD on the chassis centre line, 0.5-0.8 m from the horn, facing the rover.')
+    cfg = dict(cfg, horn_zero_deg=0.)
+    res = repeated_scans(args, cfg, args.n)
+    med, sd, k = summarize(res, 'beta_scan')
+    print(f'scan bearing with the speaker ahead: median {med:+.1f} deg, sd {sd:.1f} deg over {k} scans')
+    if sd > 8:
+        print('WARNING: spread > 8 deg. Move the setup away from walls/furniture or repeat.')
+    save_cal({'horn_zero_deg': round(med, 1)}, args.cal)
+
+
+def cmd_calib_stop(args, cfg, base):
+    print(f'Speaker dead ahead, horn pivot to speaker centre = {args.distance:.2f} m (this is where the rover will stop).')
+    res = repeated_scans(args, cfg, args.n)
+    clip = max(r['clip_frac'] for r in res)
+    pp = max(r['stats']['max_pp'] for r in res)
+    med, sd, k = summarize(res, 'A')
+    zero, zsd, _ = summarize(res, 'beta_scan')
+    print(f'loudness at {args.distance:.2f} m: median {med:.1f} (sd {sd:.1f}, {k} scans); worst clip {100*clip:.0f} %, max pp {pp}')
+    print(f'horn zero (scan bearing of the speaker dead ahead): {zero:+.1f} deg, sd {zsd:.1f} deg')
+    if clip > .05 or pp > 3800:
+        print('WARNING: the ADC clips this close. Lower the speaker volume (or the mic trimmer) and repeat '
+              'calib-stop; then redo calib-far at the same volume.')
+    if zsd > 6:
+        print('WARNING: horn zero spread > 6 deg: check the horn screw and that nothing moves; repeat.')
+    if abs(zero) > 30:
+        print('WARNING: horn zero beyond 30 deg: the horn is far off the chassis axis. Re-seat it (demo horn) first.')
+    updates = {'A_stop': round(med, 2), 'd_stop_m': args.distance}
+    if not args.keep_zero:
+        updates['horn_zero_deg'] = round(zero, 1)
+    save_cal(updates, args.cal)
+    cfg.update(A_stop=med, d_stop_m=args.distance)
+    update_exponent(cfg, args.cal)
+
+
+def cmd_calib_far(args, cfg, base):
+    print(f'Speaker dead ahead, horn pivot to speaker centre = {args.distance:.2f} m. Same volume as calib-stop.')
+    res = repeated_scans(args, cfg, args.n)
+    med, sd, k = summarize(res, 'A')
+    print(f'loudness at {args.distance:.2f} m: median {med:.1f} (sd {sd:.1f}, {k} scans)')
+    save_cal({'A_far': round(med, 2), 'd_far_m': args.distance}, args.cal)
+    cfg.update(A_far=med, d_far_m=args.distance)
+    update_exponent(cfg, args.cal)
+
+
+def update_exponent(cfg, cal):
+    if cfg.get('A_stop') and cfg.get('A_far') and cfg.get('d_far_m') and cfg['d_far_m'] > cfg['d_stop_m']:
+        n = math.log(cfg['A_stop']/cfg['A_far'])/math.log(cfg['d_far_m']/cfg['d_stop_m'])
+        print(f"range exponent n = ln(A_stop/A_far)/ln(d_far/d_stop) = {n:.2f}")
+        if not .3 <= n <= 2.:
+            print('WARNING: n outside 0.3-2: the two calibrations disagree (volume changed? reflections?). '
+                  'Clamped; redo both if possible.')
+        save_cal({'range_exponent': round(float(np.clip(n, .3, 2.)), 3)}, cal)
+
+
+def cmd_run(args, cfg, base):
+    if not cfg.get('A_stop'):
+        raise SystemExit('run calib-stop first (A_stop is not set)')
+    need_hw(args)
+    fwd, rev = drive_speeds(cfg, base)
+    print(f"demo: stop at loudness {cfg['A_stop']:.1f} (~{cfg['d_stop_m']:.2f} m), horn zero {cfg['horn_zero_deg']:+.1f} deg, "
+          f"n {cfg['range_exponent']:.2f}, {fwd:.3f} m/s fwd at PWM {cfg['drive_pwm']}"
+          f"{' [speed NOT calibrated]' if not cfg['speed_fwd_mps'] else ''}{', DRY RUN (no motion)' if args.dry else ''}")
+    stamp = time.strftime('%Y%m%dT%H%M%S')
+    out = ROOT/'Runs'/time.strftime('%Y-%m-%d')/f'{stamp}_demo{"_dry" if args.dry else ""}'
+    out.mkdir(parents=True, exist_ok=True)
+    (out/'demo_config.json').write_text(json.dumps(cfg, indent=2), encoding='utf-8')
+    rows = []
+    car = Car(cfg, base, dry=args.dry)
+    esp = Esp(args.port, cfg['settle_ms'])
+    t0 = time.monotonic()
+    try:
+        if not args.dry:
+            input('Rover on the start mark, speaker on, nobody within 1 m of either. Enter to start (Ctrl+C stops)...')
+            t0 = time.monotonic()
+        result = run_demo(esp, car, cfg, follow=args.follow, log=lambda r: rows.append({'t_s': time.monotonic()-t0, **r}))
+    except KeyboardInterrupt:
+        result = {'outcome': 'interrupted'}
+        print('\ninterrupted: motors stopped')
+    finally:
+        car.close()
+        try:
+            esp.ser.close()     # the horn keeps pointing where it last looked (at the beacon after ARRIVED)
+        except Exception:
+            pass
+    result['elapsed_s'] = round(time.monotonic()-t0, 1)
+    if rows:
+        keys = sorted({k for r in rows for k in r})
+        with (out/'cycles.csv').open('w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=keys)
+            w.writeheader()
+            w.writerows(rows)
+    (out/'summary.json').write_text(json.dumps(result, indent=2, default=float), encoding='utf-8')
+    print(f"result: {result['outcome']} after {result.get('cycles', '?')} scans, {result.get('travel_m', 0):.2f} m "
+          f"commanded travel, {result['elapsed_s']} s  ->  {out}")
+
+
+def cmd_set(args, cfg, base):
+    updates = {}
+    for item in args.pairs:
+        if '=' not in item:
+            raise SystemExit(f'expected key=value, got {item}')
+        key, value = item.split('=', 1)
+        if key not in DEFAULTS:
+            raise SystemExit(f'unknown setting {key}; known: {", ".join(sorted(DEFAULTS))}')
+        updates[key] = float(value)
+    if updates:
+        save_cal(updates, args.cal)
+    cfg = load_cal(args.cal)
+    for key in sorted(DEFAULTS):
+        print(f'  {key} = {cfg[key]}')
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--port', default='/dev/ttyUSB0')
+    p.add_argument('--config', default=str(BASE_CONFIG), help='base config with the hardware tables')
+    p.add_argument('--cal', default=str(CAL_PATH))
+    sub = p.add_subparsers(dest='cmd', required=True)
+    h = sub.add_parser('horn'); h.add_argument('--angle', type=float, default=0.)
+    w = sub.add_parser('wheels'); w.add_argument('--steer', type=float, default=30.)
+    d = sub.add_parser('drive-test'); d.add_argument('--seconds', type=float, default=2.)
+    d.add_argument('--steer', type=float, default=0.); d.add_argument('--reverse', action='store_true')
+    for name, n in [('scan', 1), ('calib-zero', 5), ('calib-stop', 4), ('calib-far', 4)]:
+        s = sub.add_parser(name); s.add_argument('--n', type=int, default=n); s.add_argument('--verbose', action='store_true')
+        if name in ('calib-stop', 'calib-far'):
+            s.add_argument('--distance', type=float, required=True)
+        if name == 'calib-stop':
+            s.add_argument('--keep-zero', action='store_true', help='do not overwrite horn_zero_deg')
+    r = sub.add_parser('run'); r.add_argument('--dry', action='store_true'); r.add_argument('--follow', action='store_true')
+    st = sub.add_parser('set', help='show settings, or change them: set steer_trim_deg=6 arrive_frac=1.1')
+    st.add_argument('pairs', nargs='*')
+    args = p.parse_args(argv)
+    cfg, base = load_cal(args.cal), load_base(args.config)
+    cfg.setdefault('wheelbase_m', base.get('wheelbase', .138))
+    {'horn': cmd_horn, 'wheels': cmd_wheels, 'drive-test': cmd_drive_test, 'scan': cmd_scan,
+     'calib-zero': cmd_calib_zero, 'calib-stop': cmd_calib_stop, 'calib-far': cmd_calib_far,
+     'run': cmd_run, 'set': cmd_set}[args.cmd](args, cfg, base)
+
+
+if __name__ == '__main__':
+    main()
