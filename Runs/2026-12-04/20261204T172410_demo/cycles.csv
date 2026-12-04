@@ -1,0 +1,2 @@
+A,A_max,act_dist,act_kind,act_reverse,act_rho,act_steer,beta,beta_scan,c2,clip_frac,clipped,contrast,cycle,edge,far_guard,max_pp,n,ok,pairs,psi,raw_beta,t_s,timeouts,unsure,valid
+13.97164518767973,13.613891594984885,0.35,drive,False,1.874208373594323,0.0,59.8,60.0,0.2801892849394983,0.0,0,1.4277820543194588,1,False,,356,22,True,11,0.0,59.8,9.53193549499997,0,True,11

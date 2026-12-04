@@ -1,0 +1,7 @@
+A,beta,clip_frac,clipped,creep,cycle,edge,kind,max_pp,n,ok,pairs,reason,t_s,timeouts,valid
+0.0,0.0,0.0,0,False,1,False,sweep,0,0,False,0,too_few_captures,23.23208478000015,3,0
+0.0,0.0,0.0,0,False,2,False,sweep,0,0,False,0,too_few_captures,30.76594366900008,3,0
+0.0,0.0,0.0,0,False,3,False,sweep,0,0,False,0,too_few_captures,38.29839012799994,3,0
+0.0,0.0,0.0,0,False,4,False,sweep,0,0,False,0,too_few_captures,45.83139347699989,3,0
+0.0,0.0,0.0,0,False,5,False,sweep,0,0,False,0,too_few_captures,53.364368699999886,3,0
+0.0,0.0,0.0,0,False,6,False,sweep,0,0,False,0,too_few_captures,60.896478903000116,3,0

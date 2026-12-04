@@ -1,6 +1,6 @@
 # Experiment index
 
-All timestamps are UTC. Each run is `Runs/YYYY-MM-DD/<UTC timestamp>_<task>/`, the layout `rover.config.create_run` writes; run paths are not renamed because configs, docs and tools refer to them. Original Oct–Nov hardware logs are in `Data/raw/` and `Data/poc/`.
+All timestamps are UTC, except the 4 Dec `rover.demo` folders (Pi local time, UTC+2). Each run is `Runs/YYYY-MM-DD/<UTC timestamp>_<task>/`, the layout `rover.config.create_run` writes; run paths are not renamed because configs, docs and tools refer to them. Original Oct–Nov hardware logs are in `Data/raw/` and `Data/poc/`.
 
 | Date | Index | Contents |
 |---|---|---|
@@ -10,6 +10,8 @@ All timestamps are UTC. Each run is `Runs/YYYY-MM-DD/<UTC timestamp>_<task>/`, t
 | 29 Nov | [2026-11-29/README.md](2026-11-29/README.md) | Tier 1 hardware session (10 runs, block calibrations, horn-centre test), bearing recalibration (19-pose grid, axis profile), range-law fit, odometry floor test, Tier 1b (5 runs) |
 | 30 Nov | – | `20261130T062859_matlab_phase_e`: MATLAB Phase E design and Simulink check (`Matlab/acoustic_pursuit_design.m`, measured config); figures copied to `Results/control_design/` |
 | 1 Dec | – | `20261201T081202_963459Z_t1_approach_sim`: Tier 1 approach simulation, open loop vs pole placement vs scheduled LQR, 48 seeds (`Tools/t1_approach_sim.py`), figures and metrics from `Matlab/t1_approach_comparison.m`; `traces.csv` (>100 MB) is not committed |
+| 3 Dec | [2026-12-03/README.md](2026-12-03/README.md) | rover1 `rover.live` controller runs with the measured config: measurement gate acceptance, one 60 s motor-on run |
+| 4 Dec | [2026-12-04/README.md](2026-12-04/README.md) | rover1 acoustic demo (`rover.demo`): run / continuous / cruise, steering trim (0 → +10), far-phase guards, sweeps while moving; folder names in Pi local time (UTC+2) |
 
 Current reference runs:
 
