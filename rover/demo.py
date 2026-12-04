@@ -23,6 +23,7 @@ Calibration values are stored in Config/demo_cal.json.
   python3 -m rover.demo run --speedy              # drive while measuring once the beacon is ahead
   python3 -m rover.demo run --speedy --follow     # chase a moving beacon (rover2: Tools/target_drive.py)
   python3 -m rover.demo run --speedy --dry        # no motion: the horn locks on and follows the speaker by hand
+  python3 -m rover.demo run --continuous          # approach without stopping to sweep, stop at the beacon
   python3 -m rover.demo run --cruise              # follow without ever stopping to sweep (sweeps while creeping)
 """
 import argparse
@@ -65,7 +66,18 @@ DEFAULTS = {
     'arrive_scans': 1,                              # consecutive loud scans needed to stop
     'clip_arrive_frac': 0.3,                        # this share of clipped pairs = too loud = arrived
     'min_captures': 8,
-    'max_cycles': 40, 'max_travel_m': 4.0,
+    'max_cycles': 40, 'max_travel_m': 6.0,
+    # Far away the reverberant field dominates and its pattern is fixed at each spot: a sweep repeated from the
+    # same spot repeats the same error, one taken 15+ cm away is independent. So bearings are fused across spots.
+    'fuse_beyond_m': 1.2,                           # estimated range beyond which sweeps are fused (median of the last fuse_n)
+    'fuse_n': 3,
+    'unsure_weight': .3,                            # weight of a sweep with no clear maximum / past-edge reading
+    'probe_step_m': .2,                             # first look unsure: step this far straight and look again
+    'edge_min_ratio': 1.25,                         # no-maximum sweep is a real edge only if its loud end beats the other by this
+    'edge_turn_deg': 30.,                           # turn for a (fused) past-edge reading
+    'align_frac': .7,                               # drive steps turn the chassis by this fraction of the bearing
+    'cruise_far_median_n': 5,                       # cruise, far: steer on the median of this many readings (room frame)
+    'cruise_far_steer_max_deg': 20.,                # cruise, far: no full-lock arcs on single echo-prone readings
     'follow_resume_frac': 0.45,                     # follow mode: chase again when loudness < this x A_stop (~0.75 m)
     'follow_stop_frac': 0.65,                       # follow mode, after the first arrival: stop chasing here (~0.5 m)
     'servo_wait_s': 0.3, 'stop_wait_s': 0.4,
@@ -92,6 +104,9 @@ DEFAULTS = {
     'cruise_wide_max_s': 8.,                        # arcing longer than this without re-centring: sweep again
     'cruise_steer_gain': .6,                        # wheel deg per deg of bearing (pursuit is too weak at 1-2 m)
     'cruise_steer_ki': .04, 'cruise_steer_i_max': 6.,   # small learned pull (a large one weaves)
+    # Simulator with a horn as directional as rover1's: the sweep over-reads off-axis (40 -> ~60 deg), on-axis
+    # it is right. Unverified on hardware, so off (slope 1); after scans at known +-30/+-45 deg set the slope.
+    'cruise_offaxis_knee_deg': 20., 'cruise_offaxis_slope': 1.,   # |beta| beyond the knee is scaled by the slope
 }
 
 
@@ -347,16 +362,26 @@ def analyze(caps, cfg, stats=None):
     X = np.column_stack([np.ones_like(x), x, x*x])
     c0, c1, c2 = np.linalg.lstsq(X*w[:, None], y*w, rcond=None)[0]
     lo, hi = x.min(), x.max()
+    unsure = False
+    ends = (float(np.exp(y[0])), float(np.exp(y[-1])))
+    loudest_end = int(np.argmax(y)) in (0, len(y)-1)
+    clear_edge = loudest_end and max(ends)/min(ends) >= cfg.get('edge_min_ratio', 1.25)
     if c2 < -1e-3:
         xv = -c1/(2*c2)
         edge = xv < lo-.05 or xv > hi+.05
+        if edge and not clear_edge:               # flat parabola peaking outside: not evidence of an edge
+            xv, edge, unsure = float(x[int(np.argmax(y))]), False, True
         xv = float(np.clip(xv, lo-1/3, hi+1/3))   # at most 20 deg beyond the swept edge
-    else:
-        xv = hi if c1 > 0 else lo                   # no maximum: the beacon is past the louder edge
+    elif clear_edge:
+        xv = hi if c1 > 0 else lo                   # no maximum, one end clearly loudest: beacon past that edge
         edge = True
         xv = xv+(1/6 if c1 > 0 else -1/6)
+    else:
+        # No maximum and no clearly louder end (flat or U-shaped, typical far away in a reverberant field):
+        # the loudest angle is the best guess, flagged so a single such sweep never drives a big turn.
+        xv, edge, unsure = float(x[int(np.argmax(y))]), False, True
     xa = float(np.clip(xv, lo, hi))
-    out.update(ok=True, edge=bool(edge), beta_scan=60.*xv, c2=float(c2),
+    out.update(ok=True, edge=bool(edge), unsure=bool(unsure), beta_scan=60.*xv, c2=float(c2),
                beta=60.*xv-cfg['horn_zero_deg'],
                A=float(np.exp(c0+c1*xa+c2*xa*xa)), A_max=float(max(out['profile'].values())),
                contrast=float(max(out['profile'].values())/min(out['profile'].values())))
@@ -393,14 +418,15 @@ def decide(s, cfg, state):
     if abs(beta_axle) > threshold or s['edge']:
         turn = min(cfg['max_turn_deg'], cfg['turn_frac']*abs(beta_axle))
         if s['edge']:
-            turn = max(turn, 40.)
+            turn = cfg['edge_turn_deg']           # past the edge: the angle is unknown, turn a fixed amount and look
         arc = math.radians(turn)*turn_radius
         side = 1. if beta_axle > 0 else -1.
         # A forward full-lock turn near the beacon can orbit it (the real turning circle is wider than
         # the nominal one): if the last forward turn did not cut the bearing by 10 deg, reverse instead.
+        # Only when the beacon is still on the side we turned toward: a side flip is an overshoot, not an orbit.
         last = state.get('last_act')
         orbit = (last is not None and last['kind'] == 'turn' and not last['reverse']
-                 and abs(beta) > abs(state.get('last_beta', 0.))-10.)
+                 and last.get('turn_deg', beta_axle)*beta_axle > 0 and abs(beta) > abs(state.get('last_beta', 0.))-10.)
         if close or rr <= cfg['reverse_turn_within_m'] or orbit:
             # Reversing with the wheels turned the other way swings the nose toward the beacon
             # and opens the distance: the three-point-turn half that cannot overshoot.
@@ -408,13 +434,54 @@ def decide(s, cfg, state):
                     'rho': r, 'turn_deg': side*turn}
         return {'kind': 'turn', 'reverse': False, 'steer': side*cfg['steer_max_deg'], 'dist': arc,
                 'rho': r, 'turn_deg': side*turn}
-    # Pursuit arc through the beacon (curvature 2y/R^2), driven part of the way.
-    R2 = xt*xt+yt*yt
-    steer = math.degrees(math.atan(L*2*yt/R2))
-    steer = float(np.clip(steer, -cfg['steer_max_deg'], cfg['steer_max_deg']))
     gap = rr-cfg['d_stop_m']
     step = float(np.clip(cfg['step_frac']*gap, cfg['min_step_m'], cfg['max_step_m']))
+    # Pursuit arc through the beacon (curvature 2y/R^2) barely turns the chassis when far (-16 deg at 1.9 m ->
+    # -2 deg wheels), leaving the horn on the beacon and the body off it. Also turn the chassis by align_frac of
+    # the bearing over the step (heading change = step tan(delta) / L); use whichever steers harder.
+    R2 = xt*xt+yt*yt
+    pursuit = math.degrees(math.atan(L*2*yt/R2))
+    align = math.degrees(math.atan(L*cfg['align_frac']*math.radians(beta_axle)/step))
+    steer = align if abs(align) > abs(pursuit) else pursuit
+    steer = float(np.clip(steer, -cfg['steer_max_deg'], cfg['steer_max_deg']))
     return {'kind': 'drive', 'reverse': False, 'steer': steer, 'dist': step, 'rho': r}
+
+
+def fuse(s, cfg, state, say=print):
+    """Far away, combine this sweep with the last ones taken at other spots (room-fixed directions via the
+    dead-reckoned heading state['psi']): weighted mean of two, weighted median of three, unsure/edge sweeps
+    down-weighted. Returns (sweep with the fused bearing, probe) where probe = first look unsure: step and look."""
+    r = rho_hat(cfg, s['A'])
+    weak = bool(s['edge'] or s.get('unsure'))
+    w = cfg['unsure_weight'] if weak else 1.
+    psi = state.get('psi', 0.)
+    if not (math.isfinite(r) and r > cfg['fuse_beyond_m']):
+        state['hist'] = [(psi+s['beta'], w, weak)]     # close: the direct sound dominates, one sweep is enough
+        return s, False
+    hist = state['hist'] = (state.get('hist', [])+[(psi+s['beta'], w, weak)])[-int(cfg['fuse_n']):]
+    if len(hist) == 1:
+        return s, weak
+    th = np.array([h[0] for h in hist])
+    ws = np.array([h[1] for h in hist])
+    if len(hist) == 2:
+        theta = float(np.sum(th*ws)/np.sum(ws))
+    else:
+        order = np.argsort(th)
+        cum = np.cumsum(ws[order])
+        theta = float(th[order][np.searchsorted(cum, cum[-1]/2.)])
+    beta = theta-psi
+    edge = all(h[2] for h in hist) and all(np.sign(h[0]-psi) == np.sign(beta) for h in hist)
+    say(f"  fused over {len(hist)} spots: bearing {beta:+.0f} deg"
+        f" (this sweep {s['beta']:+.0f}{', unsure' if weak else ''})")
+    return dict(s, beta=beta, beta_scan=beta+cfg['horn_zero_deg'], edge=edge, unsure=False), False
+
+
+def heading_change(act, cfg):
+    """Dead-reckoned heading change (deg, + = left) of a move: arc length * tan(wheel angle) / wheelbase."""
+    if act['kind'] == 'turn':
+        return act['turn_deg']
+    sgn = -1. if act.get('reverse') else 1.
+    return sgn*math.degrees(act['dist']*math.tan(math.radians(act['steer']))/cfg.get('wheelbase_m', .138))
 
 
 # ------------------------------------------------------------------ speedy: track while driving
@@ -502,6 +569,7 @@ def track(esp, car, cfg, c2, beta_scan, say=print, log=None, stop_frac=None, cru
     if cfg['speedy_settle_ms'] != cfg['settle_ms']:
         esp.set_settle(cfg['speedy_settle_ms'])
     travel, wide, t_last, dt_pair, t_wide = 0., 0, None, None, None
+    psi, cmd, world = 0., (0., 0), []     # dead-reckoned heading, last (steer, pwm), room-frame bearings
     b_scan, a_hat = beta_scan, float('nan')
     pstats = {}
     t0 = clock(esp)
@@ -515,12 +583,23 @@ def track(esp, car, cfg, c2, beta_scan, say=print, log=None, stop_frac=None, cru
             dt_pair = None if t_last is None else now-t_last
             if dt_pair is not None and car_moving(car):
                 travel += car.speed_at(car_moving(car))*dt_pair
+                if cmd[1]:
+                    psi += math.degrees(car.speed_at(cmd[1])*dt_pair*math.tan(math.radians(cmd[0]))
+                                        / cfg.get('wheelbase_m', .138))
             t_last = now
+            far = False
+            if cruise:
+                # Far away single readings swing with the room echo; the echo pattern changes as the rover moves,
+                # so steer on the median of the last readings expressed in a room-fixed frame.
+                world = (world+[psi+beta])[-int(cfg['cruise_far_median_n']):]
+                far = math.isfinite(r) and r > cfg['fuse_beyond_m']
+                if far and len(world) >= 3:
+                    beta = float(np.median(world))-psi
             # Latest pair, not the median: an early stop costs one confirming sweep, a late one a bump.
             if max(a_hat, a_last) >= (stop_frac or cfg['speedy_stop_frac'])*cfg['A_stop']:
                 outcome = 'near'
                 break
-            wide = wide+1 if abs(beta) > cfg['speedy_max_bearing_deg'] else 0
+            wide = wide+1 if (abs(beta) > cfg['speedy_max_bearing_deg'] and not far) else 0
             arc = False
             if wide >= 2:
                 if not cruise or (math.isfinite(r) and r < cfg['cruise_arc_min_m']):
@@ -552,8 +631,10 @@ def track(esp, car, cfg, c2, beta_scan, say=print, log=None, stop_frac=None, cru
                     car._steer_i = float(np.clip(getattr(car, '_steer_i', 0.)+ki*beta*dt_pair, -i_max, i_max))
                 p_term = (cfg['cruise_steer_gain']*beta if cruise
                           else pursuit_steer(cfg, beta, r, cfg['speedy_steer_gain']))
-                steer = float(np.clip(p_term+getattr(car, '_steer_i', 0.), -cfg['steer_max_deg'], cfg['steer_max_deg']))
+                lim = cfg['cruise_far_steer_max_deg'] if far else cfg['steer_max_deg']
+                steer = float(np.clip(p_term+getattr(car, '_steer_i', 0.), -lim, lim))
             car.go(steer, pwm)
+            cmd = (steer, pwm)
             set_moving(car, pwm)
             say(f"     bearing {beta:+5.1f} deg, ~{r:.2f} m, wheels {steer:+3.0f} deg "
                 f"{'(arc toward the beacon)' if arc else '(learned pull %+.0f)' % getattr(car, '_steer_i', 0.)}, PWM {pwm}")
@@ -636,16 +717,23 @@ def describe(s, cfg):
     side = 'left' if s['beta'] > 2 else 'right' if s['beta'] < -2 else 'ahead'
     r = rho_hat(cfg, s['A'])
     rtxt = f'~{r:.2f} m' if math.isfinite(r) else 'range uncalibrated'
-    return (f"bearing {s['beta']:+5.1f} deg ({side}){' [past sweep edge]' if s['edge'] else ''}, "
+    return (f"bearing {s['beta']:+5.1f} deg ({side}){' [past sweep edge]' if s['edge'] else ''}"
+            f"{' [unsure: no clear peak]' if s.get('unsure') else ''}, "
             f"loudness {s['A']:.1f} -> {rtxt}, contrast {s['contrast']:.2f}, clip {100*s['clip_frac']:.0f} %")
 
 
 # ------------------------------------------------------------------ run loop
 
-def creep_scan(esp, car, cfg, reverse, creep):
+def offaxis_correct(cfg, beta):
+    """Undo the sweep's off-axis over-read: |beta| beyond the knee scaled by the slope (on-axis unchanged)."""
+    knee, slope = cfg['cruise_offaxis_knee_deg'], cfg['cruise_offaxis_slope']
+    return beta if abs(beta) <= knee else math.copysign(knee+slope*(abs(beta)-knee), beta)
+
+
+def creep_scan(esp, car, cfg, reverse, creep, stop_level=None):
     """Full sweep with the car creeping straight (creep=True) or standing. Any pair as loud as the follow stop
     level stops the car at once (off-axis captures only under-read, so this never stops late for the beacon)."""
-    stop_level = cfg['follow_stop_frac']*cfg['A_stop']
+    stop_level = stop_level or cfg['follow_stop_frac']*cfg['A_stop']
 
     def guard(pair):
         if car_moving(car) and max(pair['Am'], pair['Ap']) >= stop_level:
@@ -661,7 +749,7 @@ def creep_scan(esp, car, cfg, reverse, creep):
     return scan(esp, cfg, reverse=reverse, on_pair=guard)
 
 
-def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None):
+def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False):
     """Follow mode that never stops to sweep.
 
     sweep: full sweep while creeping straight (standing only if the last range was close or two sweeps failed)
@@ -673,13 +761,16 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None):
     last_r, lost, cycles, travel, turns = float('nan'), 0, 0, 0., 0
     reverse_sweep = False
     max_cycles = max_cycles or 10**9
-    near = cfg['follow_stop_frac']*cfg['A_stop']
+    # finish (run --continuous): approach a fixed beacon and stop at the calibrated stop level (ARRIVED, done)
+    near_frac = cfg['arrive_frac'] if finish else cfg['follow_stop_frac']
+    near = near_frac*cfg['A_stop']
+    fstate = {'psi': 0., 'hist': []}      # sweep fusion; cleared whenever the heading changes (tracking, turns)
     c2 = None
     while cycles < max_cycles:
         if mode == 'sweep':
             cycles += 1
             creep = lost < 2 and not (math.isfinite(last_r) and last_r < cfg['cruise_creep_min_m'])
-            caps, stats = creep_scan(esp, car, cfg, reverse_sweep, creep)
+            caps, stats = creep_scan(esp, car, cfg, reverse_sweep, creep, stop_level=near)
             reverse_sweep = not reverse_sweep
             s = analyze(caps, cfg, stats)
             say(f"[sweep {cycles:2d}{', creeping' if creep else ', standing'}] {describe(s, cfg)}")
@@ -704,7 +795,15 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None):
             lost = 0
             if s.get('c2') is not None:
                 c2 = s['c2']
-            b, a = s['beta_scan'], s['A']
+            # Sweeps are taken creeping straight (heading constant), each from a new spot: fuse them far away.
+            s, probe = fuse(s, cfg, fstate, say)
+            if probe:
+                say('  no clear peak: keep creeping and sweep again from the next spot')
+                continue
+            beta_c = offaxis_correct(cfg, s['beta'])
+            if abs(beta_c-s['beta']) >= 1:
+                say(f"  off-axis: steering on {beta_c:+.0f} deg (sweep over-reads past {cfg['cruise_offaxis_knee_deg']:.0f} deg)")
+            b, a = beta_c+cfg['horn_zero_deg'], s['A']
             last_r = rho_hat(cfg, a)
             mode = 'hold' if a >= near else 'track'
             if mode == 'hold':
@@ -712,7 +811,8 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None):
                 set_moving(car, 0)
                 say('  close behind the beacon: holding, horn locked on it')
         elif mode == 'track':
-            out, d, b, a = track(esp, car, cfg, c2, b, say, log, stop_frac=cfg['follow_stop_frac'], cruise=True)
+            fstate['hist'] = []
+            out, d, b, a = track(esp, car, cfg, c2, b, say, log, stop_frac=near_frac, cruise=True)
             travel += d
             last_r = rho_hat(cfg, a) if math.isfinite(a) else last_r
             if out == 'near':
@@ -723,6 +823,17 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None):
                 mode = 'turn'
             else:
                 mode = 'sweep'          # lost / arc too long: re-acquire, still creeping
+        elif mode == 'hold' and finish:
+            car.stop()
+            set_moving(car, 0)
+            beta = b-cfg['horn_zero_deg']
+            if abs(beta) > cfg['arrive_max_bearing_deg'] and turns < 3 and math.isfinite(a):
+                mode = 'turn'               # loud but well off to the side: square up first
+                continue
+            esp.set(delta=1., center=float(np.clip(b, -60, 60)))
+            say(f"  ARRIVED: loudness {a:.1f} >= {near:.1f} (stop level), bearing {beta:+.0f} deg. "
+                f"Horn now points at the beacon.")
+            return {'outcome': 'arrived', 'cycles': cycles, 'travel_m': travel}
         elif mode == 'hold':
             res = hold(esp, cfg, c2, b, say)
             if res is None:
@@ -753,10 +864,11 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None):
     return {'outcome': 'max_cycles', 'cycles': cycles, 'travel_m': travel}
 
 
-def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, speedy=False, cruise=False):
+def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, speedy=False, cruise=False,
+             continuous=False):
     """Main loop; returns a summary dict. esp/car may be the real classes or simulator stand-ins."""
-    if cruise:
-        return run_cruise(esp, car, cfg, log=log, say=say, max_cycles=max_cycles)
+    if cruise or continuous:
+        return run_cruise(esp, car, cfg, log=log, say=say, max_cycles=max_cycles, finish=continuous and not cruise)
     state = {'loud': 0}
     reverse_sweep, lost, travel, cycles = False, 0, 0., 0
     arrived = False
@@ -841,11 +953,18 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
                 if not getattr(esp, 'simulated', False):
                     time.sleep(.5)
                 continue
-        act = decide(s, cfg, state)
+        raw_beta = s['beta']
+        s, probe = fuse(s, cfg, state, say)
+        if probe:
+            act = {'kind': 'drive', 'reverse': False, 'steer': 0., 'dist': cfg['probe_step_m'],
+                   'rho': rho_hat(cfg, s['A'])}
+            say('  no clear peak from this spot: stepping ahead to look from another spot')
+        else:
+            act = decide(s, cfg, state)
         state['last_act'], state['last_beta'] = act, s['beta']
         if log:
-            log({'cycle': cycles, **{k: v for k, v in s.items() if k != 'profile'}, **stats,
-                 **{f'act_{k}': v for k, v in act.items()}})
+            log({'cycle': cycles, **{k: v for k, v in s.items() if k != 'profile'}, **stats, 'raw_beta': raw_beta,
+                 'psi': state.get('psi', 0.), **{f'act_{k}': v for k, v in act.items()}})
         if act['kind'] == 'arrive':
             esp.set(delta=1., center=float(np.clip(s['beta_scan'], -60, 60)))   # horn looks at the beacon
             say(f"  ARRIVED: loudness {s['A']:.1f} >= {cfg['arrive_frac']*cfg['A_stop']:.1f} (stop level), "
@@ -858,6 +977,7 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
             if speedy:
                 arrived, state['loud'], travel = False, 0, 0.
                 chase(s['beta_scan'], holding=True)
+                state['hist'] = []          # heading not dead-reckoned through chase legs
             continue
         if act['kind'] == 'wait':
             say('  loud: confirming with another scan')
@@ -868,12 +988,14 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
             break
         if speedy and act['kind'] == 'drive' and s['A'] < cfg['speedy_stop_frac']*cfg['A_stop']:
             chase(s['beta_scan'])
+            state['hist'] = []
             continue
         verb = ('reverse-turn' if act['reverse'] else 'turn') if act['kind'] == 'turn' else 'drive'
         extra = f", heading change ~{act['turn_deg']:+.0f} deg" if act['kind'] == 'turn' else ''
         say(f"  {verb}: {act['dist']*100:.0f} cm, wheels {act['steer']:+.0f} deg{extra}")
         car.move(act['dist'], act['steer'], reverse=act['reverse'])
         travel += act['dist']
+        state['psi'] = state.get('psi', 0.)+heading_change(act, cfg)
     result.setdefault('cycles', cycles)
     result.setdefault('travel_m', travel)
     return result
@@ -1034,9 +1156,9 @@ def cmd_run(args, cfg, base):
     print(f"demo: stop at loudness {cfg['A_stop']:.1f} (~{cfg['d_stop_m']:.2f} m), horn zero {cfg['horn_zero_deg']:+.1f} deg, "
           f"n {cfg['range_exponent']:.2f}, {fwd:.3f} m/s fwd at PWM {cfg['drive_pwm']}"
           f"{' [speed NOT calibrated]' if not cfg['speed_fwd_mps'] else ''}{', DRY RUN (no motion)' if args.dry else ''}"
-          f"{', SPEEDY' if args.speedy else ''}{', FOLLOW' if args.follow else ''}{', CRUISE (follow, no stop-to-sweep)' if args.cruise else ''}")
+          f"{', SPEEDY' if args.speedy else ''}{', FOLLOW' if args.follow else ''}{', CRUISE (follow, no stop-to-sweep)' if args.cruise else ''}{', CONTINUOUS' if args.continuous else ''}")
     stamp = time.strftime('%Y%m%dT%H%M%S')
-    out = ROOT/'Runs'/time.strftime('%Y-%m-%d')/f'{stamp}_demo{"_cruise" if args.cruise else ""}{"_dry" if args.dry else ""}'
+    out = ROOT/'Runs'/time.strftime('%Y-%m-%d')/f'{stamp}_demo{"_cruise" if args.cruise else "_cont" if args.continuous else ""}{"_dry" if args.dry else ""}'
     out.mkdir(parents=True, exist_ok=True)
     (out/'demo_config.json').write_text(json.dumps(cfg, indent=2), encoding='utf-8')
     rows = []
@@ -1048,6 +1170,7 @@ def cmd_run(args, cfg, base):
             input('Rover on the start mark, speaker on, nobody within 1 m of either. Enter to start (Ctrl+C stops)...')
             t0 = time.monotonic()
         result = run_demo(esp, car, cfg, follow=args.follow or args.cruise, speedy=args.speedy, cruise=args.cruise,
+                          continuous=args.continuous,
                           log=lambda r: rows.append({'t_s': time.monotonic()-t0, **r}))
     except KeyboardInterrupt:
         result = {'outcome': 'interrupted'}
@@ -1105,6 +1228,7 @@ def main(argv=None):
     r = sub.add_parser('run'); r.add_argument('--dry', action='store_true'); r.add_argument('--follow', action='store_true')
     r.add_argument('--speedy', action='store_true', help='drive while measuring once the beacon is roughly ahead')
     r.add_argument('--cruise', action='store_true', help='follow mode that sweeps while creeping and never stops to sweep')
+    r.add_argument('--continuous', action='store_true', help='approach a fixed beacon without stopping to sweep')
     st = sub.add_parser('set', help='show settings, or change them: set steer_trim_deg=6 arrive_frac=1.1')
     st.add_argument('pairs', nargs='*')
     args = p.parse_args(argv)

@@ -31,16 +31,25 @@ CAPTURE_S = .038
 
 
 class World:
-    def __init__(self, rng, volume=.6, horn_offset=None, room=True, big=False):
+    def __init__(self, rng, volume=.6, horn_offset=None, room=True, big=False, reflect=1., horn_sigma=77., horn_floor=.3,
+                 lobes=0., rev_lobes=0.):
         self.rng = rng
+        self.horn_sigma, self.horn_floor = horn_sigma, horn_floor
         self.K, self.R = 57.4*volume, 22.*volume
         self.horn_offset = rng.uniform(-15, 15) if horn_offset is None else horn_offset
         self.speaker = np.array([0., 0.])
         self.spk_axis = math.pi
         walls = [('x', 3.5), ('x', -3.5), ('y', 3.3), ('y', -3.6)] if big else [('x', .7), ('x', -2.6), ('y', 1.7), ('y', -1.9)]
         self.walls = walls if room else []
-        self.wall_coef = [rng.uniform(.35, .6) for _ in self.walls]
+        self.wall_coef = [min(.95, rng.uniform(.35, .6)*reflect) for _ in self.walls]
         self.field = [(rng.normal(size=2)*2*math.pi/rng.uniform(.25, .6), rng.uniform(0, 2*math.pi)) for _ in range(4)]
+        # --lobes: frozen multipath lobes over the horn's world direction, felt only when the chassis is NOT
+        # pointed at the speaker (the hardware observation: on-axis bearings are right, off-axis ones are not)
+        self.lobes = lobes
+        # --rev-lobes: reverberant-field fluctuation over horn direction, frozen per 15 cm cell (changes only when
+        # the rover moves), weighted by the reverberant share of the power: negligible close, dominant past ~2.5 m
+        self.rev_lobes, self.rev_cells, self.rev_seed = rev_lobes, {}, int(rng.integers(1 << 30))
+        self.lobe_terms = [(rng.uniform(2.5, 7.), rng.uniform(0, 2*math.pi)) for _ in range(3)]
         self.pose = np.array([0., 0., 0.])
         self.L, self.h = .138, .13
         self.time = 0.
@@ -102,7 +111,8 @@ class World:
         def G(src):
             d = src-hp
             ang = (math.atan2(d[1], d[0])-horn_dir+math.pi) % (2*math.pi)-math.pi
-            return .3+.7*math.exp(-ang**2/(2*math.radians(77)**2)), max(np.hypot(*d), .03), math.atan2(-d[1], -d[0])
+            f = self.horn_floor
+            return f+(1-f)*math.exp(-ang**2/(2*math.radians(self.horn_sigma)**2)), max(np.hypot(*d), .03), math.atan2(-d[1], -d[0])
 
         g, r, out_ang = G(self.speaker)
         off = (out_ang-self.spk_axis+math.pi) % (2*math.pi)-math.pi
@@ -113,6 +123,17 @@ class World:
             power += (coef*self.K*gi*.8/ri)**2
         power += self.R**2*(.5+.5*g)
         lnfield = sum(.04*math.sin(k@hp+ph) for k, ph in self.field)
+        if self.rev_lobes:
+            cell = (int(math.floor(hp[0]/.15)), int(math.floor(hp[1]/.15)))
+            if cell not in self.rev_cells:
+                r_ = np.random.default_rng([self.rev_seed, cell[0] & 0xffff, cell[1] & 0xffff])
+                self.rev_cells[cell] = [(r_.uniform(1.5, 4.), r_.uniform(0, 2*math.pi)) for _ in range(3)]
+            rev_share = self.R**2*(.5+.5*g)/power
+            lnfield += self.rev_lobes*rev_share*sum(math.sin(k*horn_dir+ph) for k, ph in self.rev_cells[cell])/math.sqrt(1.5)
+        if self.lobes:
+            _, b_true = self.range_bearing()
+            w = 1-math.exp(-(b_true/25.)**2)
+            lnfield += self.lobes*w*sum(math.sin(k*horn_dir+ph) for k, ph in self.lobe_terms)/math.sqrt(1.5)
         return math.sqrt(power)*math.exp(lnfield+self.rng.normal(0, .045))
 
 
@@ -272,7 +293,16 @@ def make_cfg(a):
 def trial(seed, a, base_cfg):
     rng = np.random.default_rng(seed)
     base = demo.load_base()
-    world = World(rng, volume=a.volume, room=not a.no_room, horn_offset=a.horn_offset, big=a.follow)
+    world = World(rng, volume=a.volume, room=not a.no_room, horn_offset=a.horn_offset, big=a.follow and not a.small_room,
+                  reflect=a.reflect, horn_sigma=a.horn_sigma, horn_floor=a.horn_floor, lobes=a.lobes,
+                  rev_lobes=a.rev_lobes)
+    if a.corridor:
+        # demo-room layout: target drives straight down +x, side walls at y = +-W/2, end wall just past its stop
+        x_end = a.target_speed*a.follow_s+.5
+        world.walls = [('y', a.corridor/2), ('y', -a.corridor/2), ('x', x_end), ('x', -(a.r_max+.8))]
+        world.wall_coef = [min(1.4, rng.uniform(.35, .6)*a.reflect) for _ in world.walls]
+        if a.one_wall:                                   # only the +y wall is hard; the rest absorb
+            world.wall_coef = [world.wall_coef[0], .1, .2, .2]
     cfg = calibrate(world, base_cfg, a.d_stop, 1.0, base_cfg['settle_ms'])
     car = FakeCar(world, cfg, rng, base)
     if a.slip is not None:
@@ -286,6 +316,11 @@ def trial(seed, a, base_cfg):
     world.min_clear = np.inf
     world.speaker = np.array([0., 0.])
     world.place(rng.uniform(a.r_min, a.r_max), rng.uniform(-a.beta_max, a.beta_max))
+    if a.corridor:
+        r0, y0, b0 = rng.uniform(a.r_min, a.r_max), rng.uniform(-.15, .15), math.radians(rng.uniform(-a.beta_max, a.beta_max))
+        hp = np.array([-math.sqrt(r0*r0-y0*y0), y0])
+        th = math.atan2(-y0, -hp[0])-b0
+        world.pose = np.array([hp[0]-world.h*math.cos(th), hp[1]-world.h*math.sin(th), th])
     if a.aim is not None:
         d = world.horn_pos()-world.speaker
         world.spk_axis = math.atan2(d[1], d[0])+math.radians(rng.uniform(-a.aim, a.aim))
@@ -295,7 +330,7 @@ def trial(seed, a, base_cfg):
     if a.follow:
         trace = []
         d = world.speaker-world.horn_pos()
-        away = math.atan2(d[1], d[0])+math.radians(rng.uniform(-20, 20))
+        away = 0. if a.corridor else math.atan2(d[1], d[0])+math.radians(rng.uniform(-20, 20))
         world.target = Target(world, a.target, a.target_speed, away, start_after=a.target_delay)
         world.spk_axis = away+math.pi
 
@@ -318,13 +353,16 @@ def trial(seed, a, base_cfg):
         t_go = world.target.start_after if a.after_arrival else a.target_delay
         tr = np.array([(t, r) for t, r, _ in trace if t > t_go+20])
         final_r, final_b = world.range_bearing()
+        tb = np.array([abs(b) for t, _, b in trace if t > t_go+10])
         return {'seed': seed, 'outcome': 'follow', 'min_clear': world.min_clear, 'time': world.time,
+                'aligned': float(np.mean(tb < 20.)) if len(tb) else np.nan,
                 'r_med': float(np.median(tr[:, 1])) if len(tr) else np.nan,
                 'r_max': float(tr[:, 1].max()) if len(tr) else np.nan,
                 'final_r': final_r, 'final_b': final_b,
                 'target_moved': float(np.hypot(*world.speaker)), 'log': lines,
                 'cycles': 0, 'n': cfg['range_exponent'], 'zero_err': cfg['horn_zero_deg']+world.horn_offset}
-    res = demo.run_demo(esp, car, cfg, speedy=a.speedy, say=lambda t: lines.append(f'{world.time:6.1f}s {t}'))
+    res = demo.run_demo(esp, car, cfg, speedy=a.speedy, continuous=a.continuous,
+                        say=lambda t: lines.append(f'{world.time:6.1f}s {t}'), max_cycles=60 if a.continuous else None)
     final_r, final_b = world.range_bearing()
     return {'seed': seed, 'outcome': res['outcome'], 'cycles': res['cycles'],
             'final_r': final_r, 'final_b': final_b, 'min_clear': world.min_clear, 'time': world.time,
@@ -340,6 +378,13 @@ def parser():
     p.add_argument('--beta-max', type=float, default=50.)
     p.add_argument('--volume', type=float, default=.6)
     p.add_argument('--no-room', action='store_true')
+    p.add_argument('--reflect', type=float, default=1., help='wall reflection coefficient scale (1.6 ~ hard walls)')
+    p.add_argument('--small-room', action='store_true', help='follow mode in the small room (walls 0.7-2.6 m)')
+    p.add_argument('--horn-sigma', type=float, default=77.); p.add_argument('--horn-floor', type=float, default=.3)
+    p.add_argument('--lobes', type=float, default=0., help='off-axis multipath lobe depth (ln units, 0.3 = strong)')
+    p.add_argument('--rev-lobes', type=float, default=0., help='reverberant-field lobe depth (ln units), frozen per spot')
+    p.add_argument('--one-wall', action='store_true', help='corridor: only one side wall reflects')
+    p.add_argument('--corridor', type=float, default=0., help='follow: room W m wide around the straight target path')
     p.add_argument('--aim', type=float, default=None,
                    help='speaker aimed at the rover start within +-AIM deg (default: speaker fixed facing -x)')
     p.add_argument('--horn-offset', type=float, default=None, help='fixed horn mount error (deg); default U(-15, 15)')
@@ -348,6 +393,7 @@ def parser():
     p.add_argument('--steer-scale', type=float, default=None, help='actual/commanded wheel angle (wide turns < 1)')
     p.add_argument('--set', action='append', default=[], help='demo setting key=value (float)')
     p.add_argument('--speedy', action='store_true')
+    p.add_argument('--continuous', action='store_true', help='run --continuous: approach without stop-to-sweep')
     p.add_argument('--cruise', action='store_true', help='with --follow: sweep while creeping, never stop to sweep')
     p.add_argument('--follow', action='store_true', help='moving target (rover2) instead of a fixed beacon')
     p.add_argument('--target', default='stopgo', choices=['straight', 'stopgo', 'arc', 'zigzag'])
@@ -375,7 +421,9 @@ def main():
         print(f"range from 20 s after rover2 starts: median {np.nanmedian(rm):.2f} m, worst max {np.nanmax(rx):.2f} m, "
               f"trials that never fell behind 1.0 m: {int(np.sum(rx < 1.0))}/{len(rows)}")
         print(f"final range median {np.median([r['final_r'] for r in rows]):.2f} m, final |bearing| median "
-              f"{np.median(np.abs([r['final_b'] for r in rows])):.0f} deg")
+              f"{np.median(np.abs([r['final_b'] for r in rows])):.0f} deg, time pointed within 20 deg (from 10 s): "
+              f"median {100*np.nanmedian([r['aligned'] for r in rows]):.0f} %, worst {100*np.nanmin([r['aligned'] for r in rows]):.0f} %, "
+              f"lost (< 50 %) {sum(r['aligned'] < .5 for r in rows)}/{len(rows)}")
         return
     fr = np.array([r['final_r'] for r in rows]); fb = np.abs([r['final_b'] for r in rows])
     good = sum(r['outcome'] == 'arrived' and abs(r['final_r']-a.d_stop) <= .12 and abs(r['final_b']) <= 25

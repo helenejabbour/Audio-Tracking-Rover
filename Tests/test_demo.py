@@ -141,9 +141,13 @@ class DemoTests(unittest.TestCase):
         a = demo.decide(mid, self.cfg, {})
         self.assertEqual((a['kind'], a['reverse']), ('turn', True))
         self.assertGreater(a['steer'], 0)
-        state = {'last_act': {'kind': 'turn', 'reverse': False}, 'last_beta': -50.}
+        state = {'last_act': {'kind': 'turn', 'reverse': False, 'turn_deg': -40.}, 'last_beta': -50.}
         a = demo.decide(dict(side, beta=-48.), self.cfg, state)   # forward turn did not help: orbit guard
         self.assertTrue(a['reverse'])
+        a = demo.decide(dict(side, beta=48.), self.cfg, state)    # side flipped: overshoot, not orbit
+        self.assertEqual((a['kind'], a['reverse']), ('turn', False))
+        a = demo.decide(dict(far, beta=0., edge=True), self.cfg, {})
+        self.assertLessEqual(abs(a['turn_deg']), self.cfg['edge_turn_deg'])   # edge: fixed modest turn
         close_side = dict(far, beta=40., A=80.)
         a = demo.decide(close_side, self.cfg, {})
         self.assertEqual((a['kind'], a['reverse']), ('turn', True))
@@ -179,6 +183,26 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(sum(r['min_clear'] <= 0 for r in rows), 0)
         self.assertTrue(all(r['r_max'] < 1.2 for r in rows))
         self.assertTrue(all(r['target_moved'] > 1.0 for r in rows))
+
+    def test_flat_sweep_is_unsure_not_edge(self):
+        caps = [(float(a), 20.*(1+.004*abs(a))) for a in range(-60, 61, 20) for _ in range(4)]   # U-shaped
+        s = demo.analyze(caps, self.cfg)
+        self.assertTrue(s['ok'] and s['unsure'])
+        self.assertFalse(s['edge'])
+
+    def test_far_stop_listen_reflective(self):
+        rows = self.sim(['--corridor', '4', '--horn-sigma', '50', '--horn-floor', '.2', '--r-min', '3.0',
+                         '--r-max', '3.3', '--beta-max', '10', '--aim', '10', '--rev-lobes', '.5'], 10)
+        self.assertGreaterEqual(sum(map(self.ok, rows)), 8)
+        self.assertEqual(sum(r['min_clear'] <= 0 for r in rows), 0)
+
+    def test_continuous_run_arrives(self):
+        rows = self.sim(['--corridor', '4', '--horn-sigma', '50', '--horn-floor', '.2', '--r-min', '3.0',
+                         '--r-max', '3.3', '--beta-max', '10', '--aim', '10', '--rev-lobes', '.5', '--continuous'], 8)
+        self.assertGreaterEqual(sum(map(self.ok, rows)), 7)
+        self.assertTrue(all(r['time'] < 120 for r in rows))
+        for r in rows:
+            self.assertFalse(any('[scan' in l or 'drive:' in l for l in r['log']))     # no stop-listen steps
 
     def test_cruise_follow_never_stops_to_sweep(self):
         rows = self.sim(['--aim', '20', '--follow', '--cruise', '--target', 'straight', '--target-speed', '0.05',
