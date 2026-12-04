@@ -76,6 +76,12 @@ DEFAULTS = {
     'edge_min_ratio': 1.25,                         # no-maximum sweep is a real edge only if its loud end beats the other by this
     'edge_turn_deg': 30.,                           # turn for a (fused) past-edge reading
     'align_frac': .7,                               # drive steps turn the chassis by this fraction of the bearing
+    # Rover1 data, 4 Dec: below ~0.4 x A_stop (beyond ~0.85 m) sweep bearings are spread over +-80 deg at
+    # random and loudness no longer falls with distance: no direction information. There the start alignment
+    # is trusted (drive straight); bearings are used only once the beacon is loud enough.
+    'far_straight': 1, 'trust_frac': .4, 'far_step_m': .35,
+    'clip_arrive_min_frac': .5,                     # clipping means "arrived" only when already this loud (x A_stop):
+                                                    # far-away clipping on rover1 is electrical spikes, not sound
     'sweep_while_moving': 0,                        # 1 = full sweeps while creeping (fails on rover1: motor noise /
                                                     # supply dips left 0-6 usable captures per sweep, 4 Dec)
     'cruise_far_median_n': 5,                       # cruise, far: steer on the median of this many readings (room frame)
@@ -402,7 +408,8 @@ def decide(s, cfg, state):
     """Next action from one analysed scan. state carries 'loud' (consecutive loud scans)."""
     beta = s['beta']
     r = rho_hat(cfg, s['A'])
-    loud = s['A'] >= cfg['arrive_frac']*cfg['A_stop'] or s['clip_frac'] >= cfg['clip_arrive_frac']
+    loud = (s['A'] >= cfg['arrive_frac']*cfg['A_stop']
+            or (s['clip_frac'] >= cfg['clip_arrive_frac'] and s['A'] >= cfg['clip_arrive_min_frac']*cfg['A_stop']))
     state['loud'] = state.get('loud', 0)+1 if loud else 0
     L = cfg.get('wheelbase_m', .138)
     turn_radius = L/math.tan(math.radians(cfg['steer_max_deg']))
@@ -942,7 +949,8 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
         s = analyze(caps, cfg, stats)
         say(f'[scan {cycles:2d}] {describe(s, cfg)}')
         if not s['ok']:
-            if stats['pairs'] and stats['clipped']/stats['pairs'] >= cfg['clip_arrive_frac']:
+            if (stats['pairs'] and stats['clipped']/stats['pairs'] >= cfg['clip_arrive_frac']
+                    and state.get('last_A', 0.) >= cfg['clip_arrive_min_frac']*cfg['A_stop']):
                 s.update(ok=True, beta=0., A=float('inf'), edge=False, beta_scan=cfg['horn_zero_deg'])
             else:
                 lost += 1
@@ -969,13 +977,25 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
                     time.sleep(.5)
                 continue
         raw_beta = s['beta']
-        s, probe = fuse(s, cfg, state, say)
-        if probe:
-            act = {'kind': 'drive', 'reverse': False, 'steer': 0., 'dist': cfg['probe_step_m'],
-                   'rho': rho_hat(cfg, s['A'])}
-            say('  no clear peak from this spot: stepping ahead to look from another spot')
+        state['last_A'] = s['A']
+        far = (cfg['far_straight'] and not speedy and math.isfinite(s['A'])
+               and s['A'] < cfg['trust_frac']*cfg['A_stop'])
+        if far:
+            state['hist'], probe = [], False
+            r = rho_hat(cfg, s['A'])
+            step = float(np.clip(cfg['step_frac']*((r if math.isfinite(r) else 1.)-cfg['d_stop_m']),
+                                 cfg['min_step_m'], cfg['far_step_m']))
+            act = {'kind': 'drive', 'reverse': False, 'steer': 0., 'dist': step, 'rho': r}
+            say(f"  far (loudness {s['A']:.1f} < {cfg['trust_frac']*cfg['A_stop']:.1f}): bearing not reliable here, "
+                f"keeping the start heading")
         else:
-            act = decide(s, cfg, state)
+            s, probe = fuse(s, cfg, state, say)
+            if probe:
+                act = {'kind': 'drive', 'reverse': False, 'steer': 0., 'dist': cfg['probe_step_m'],
+                       'rho': rho_hat(cfg, s['A'])}
+                say('  no clear peak from this spot: stepping ahead to look from another spot')
+            else:
+                act = decide(s, cfg, state)
         state['last_act'], state['last_beta'] = act, s['beta']
         if log:
             log({'cycle': cycles, **{k: v for k, v in s.items() if k != 'profile'}, **stats, 'raw_beta': raw_beta,
@@ -1072,10 +1092,22 @@ def cmd_drive_test(args, cfg, base):
         car.close()
     text = input('distance travelled along the floor in cm (Enter to skip): ').strip()
     if text:
-        v = float(text)/100/args.seconds
+        x = float(text)/100
+        v = x/args.seconds
         key = 'speed_rev_mps' if args.reverse else 'speed_fwd_mps'
         save_cal({key: round(v, 4)}, args.cal)
         print(f'{key} = {v:.3f} m/s (speed table guess was {.75*table_speed(base, cfg["drive_pwm"]):.3f})')
+        if not args.reverse and abs(args.steer) < 1e-9:
+            side = input('sideways offset of the end point from the straight line in cm, + = ended LEFT, '
+                         '- = ended RIGHT (Enter to skip): ').strip()
+            if side and x > .1:
+                # constant wheel-angle error d bends the path into an arc: y = x^2 tan(d) / (2 L)
+                L = cfg.get('wheelbase_m', .138)
+                pull = math.degrees(math.atan(2*L*(float(side)/100)/(x*x)))
+                trim = round(cfg.get('steer_trim_deg', 0.)-pull, 1)
+                print(f'wheels pull {pull:+.1f} deg at "straight" -> steer_trim_deg {trim:+.1f} (was '
+                      f'{cfg.get("steer_trim_deg", 0.):+.1f}). Repeat the test to confirm a straight run.')
+                save_cal({'steer_trim_deg': trim}, args.cal)
 
 
 def repeated_scans(args, cfg, n):

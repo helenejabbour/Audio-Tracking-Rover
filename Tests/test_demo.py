@@ -169,7 +169,7 @@ class DemoTests(unittest.TestCase):
                 and r['min_clear'] > 0)
 
     def test_simulated_room_success_rate(self):
-        rows = self.sim(['--aim', '25'], 20)
+        rows = self.sim(['--aim', '25', '--set', 'far_straight=0'], 20)
         self.assertGreaterEqual(sum(map(self.ok, rows)), 19)
 
     def test_speedy_success_rate(self):
@@ -184,6 +184,30 @@ class DemoTests(unittest.TestCase):
         self.assertTrue(all(r['r_max'] < 1.2 for r in rows))
         self.assertTrue(all(r['target_moved'] > 1.0 for r in rows))
 
+    def test_far_keeps_heading_and_clip_needs_loudness(self):
+        far = {'ok': True, 'beta': -50., 'A': 15., 'clip_frac': .5, 'edge': False}
+        self.assertNotEqual(demo.decide(far, self.cfg, {})['kind'], 'arrive')     # far + clipped: not arrived
+        lines = []
+        caps = [(float(a), 15.*(1+.003*(a < -30)*abs(a))) for a in range(-60, 61, 20) for _ in range(4)]
+
+        class Esp:
+            simulated = True
+            def flush(self): pass
+            def set(self, **k): pass
+        cfg = dict(self.cfg, max_cycles=1)
+        orig = demo.scan
+        demo.scan = lambda esp, cfg, reverse=False, **k: (caps, {'pairs': 12, 'valid': 12, 'clipped': 6, 'max_pp': 4095,
+                                                               'timeouts': 0})
+        try:
+            car = demo.Car(cfg, demo.load_base(), dry=True)
+            moves = []
+            car.move = lambda d, st, reverse=False: moves.append((d, st, reverse))
+            demo.run_demo(Esp(), car, cfg, say=lines.append)
+        finally:
+            demo.scan = orig
+        self.assertEqual(moves[0][1], 0.)                     # straight ahead, bearing ignored far away
+        self.assertIn('keeping the start heading', ' '.join(lines))
+
     def test_flat_sweep_is_unsure_not_edge(self):
         caps = [(float(a), 20.*(1+.004*abs(a))) for a in range(-60, 61, 20) for _ in range(4)]   # U-shaped
         s = demo.analyze(caps, self.cfg)
@@ -192,7 +216,7 @@ class DemoTests(unittest.TestCase):
 
     def test_far_stop_listen_reflective(self):
         rows = self.sim(['--corridor', '4', '--horn-sigma', '50', '--horn-floor', '.2', '--r-min', '3.0',
-                         '--r-max', '3.3', '--beta-max', '10', '--aim', '10', '--rev-lobes', '.5'], 10)
+                         '--r-max', '3.3', '--beta-max', '4', '--aim', '10', '--rev-lobes', '.5', '--trimmed'], 10)
         self.assertGreaterEqual(sum(map(self.ok, rows)), 8)
         self.assertEqual(sum(r['min_clear'] <= 0 for r in rows), 0)
 

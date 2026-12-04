@@ -313,6 +313,8 @@ def trial(seed, a, base_cfg):
         car.sscale = a.steer_scale
     # the operator measured the floor speed with drive-test
     cfg['speed_fwd_mps'] = cfg['speed_rev_mps'] = car.true_speed(cfg['drive_pwm'])
+    if a.trimmed:                     # ... and the wheel pull (drive-test sideways offset), to +-0.5 deg
+        car.trim = -car.sbias/car.sscale+rng.uniform(-.5, .5)
     world.min_clear = np.inf
     world.speaker = np.array([0., 0.])
     world.place(rng.uniform(a.r_min, a.r_max), rng.uniform(-a.beta_max, a.beta_max))
@@ -393,6 +395,7 @@ def parser():
     p.add_argument('--steer-scale', type=float, default=None, help='actual/commanded wheel angle (wide turns < 1)')
     p.add_argument('--set', action='append', default=[], help='demo setting key=value (float)')
     p.add_argument('--speedy', action='store_true')
+    p.add_argument('--trimmed', action='store_true', help='steering trim measured with drive-test (residual +-0.5 deg)')
     p.add_argument('--continuous', action='store_true', help='run --continuous: approach without stop-to-sweep')
     p.add_argument('--cruise', action='store_true', help='with --follow: sweep while creeping, never stop to sweep')
     p.add_argument('--follow', action='store_true', help='moving target (rover2) instead of a fixed beacon')
