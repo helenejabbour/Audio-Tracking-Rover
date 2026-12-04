@@ -51,6 +51,7 @@ DEFAULTS = {
     'drive_pwm': 50,                                # back-wheel PWM for every move
     'speed_fwd_mps': None, 'speed_rev_mps': None,   # measured floor speed at drive_pwm (drive-test)
     'steer_max_deg': 35.,                           # full lock used for turns (table goes to 45)
+    'steer_preload_deg': 10.,                       # approach every stop-and-go wheel angle from this far right
     'steer_trim_deg': 2.6,                         # added to every wheel command; + = left (drive-test --steer)
     'reverse_turn_within_m': 1.0,                   # big corrections inside this range are reverse-turns
     'horn_offset_m': 0.13,                          # horn pivot ahead of the rear axle
@@ -231,9 +232,16 @@ class Car:
         angle = steer_deg+self.cfg.get('steer_trim_deg', 0.)
         return int(round(np.interp(float(np.clip(angle, -lim, lim)), table[:, 0], table[:, 1])))
 
-    def steer(self, steer_deg):
-        if self.front is not None:
-            self.front.turn(self.servo(steer_deg))
+    def steer(self, steer_deg, preload=False):
+        """preload: first go steer_preload_deg further right, then back, so the linkage slack is always taken
+        up from the same side (rover1: trim +4.6 and +8 drove the same path when approached from the left)."""
+        if self.front is None:
+            return
+        pre = self.cfg.get('steer_preload_deg', 0.)
+        if preload and pre:
+            self.front.turn(self.servo(steer_deg-pre))
+            time.sleep(.2)
+        self.front.turn(self.servo(steer_deg))
 
     def stop(self):
         self._pwm = 0
@@ -247,7 +255,7 @@ class Car:
         if self.dry:
             return seconds
         try:
-            self.steer(steer_deg)
+            self.steer(steer_deg, preload=True)
             time.sleep(self.cfg['servo_wait_s'])
             if reverse:
                 self.back.backward()
@@ -1126,7 +1134,7 @@ def cmd_drive_test(args, cfg, base):
               f"wheels {args.steer:+.0f} deg, trim {cfg['steer_trim_deg']:+.1f} deg (servo {car.servo(args.steer)}). "
               f"Mark the start position (rear axle or a wheel).")
         input('Enter to go...')
-        car.steer(args.steer)
+        car.steer(args.steer, preload=True)
         time.sleep(cfg['servo_wait_s'])
         (car.back.backward if args.reverse else car.back.forward)()
         car.back.speed = int(cfg['drive_pwm'])
@@ -1275,10 +1283,10 @@ def cmd_run(args, cfg, base):
     t0 = time.monotonic()
     try:
         if not args.dry:
-            car.steer(0.)
+            car.steer(0., preload=True)
             time.sleep(cfg['servo_wait_s'])
             esp.set(delta=1., center=float(cfg['horn_zero_deg']))
-            print(f"Wheels centred (servo {car.servo(0.)}, trim {cfg.get('steer_trim_deg', 0.):+.0f} deg) and horn at its zero. "
+            print(f"Wheels centred (servo {car.servo(0.)}, trim {cfg.get('steer_trim_deg', 0.):+.1f} deg) and horn at its zero. "
                   f"Check both point straight ahead; if the wheels do not, Ctrl+C and fix with "
                   f"'python3 -m rover.demo set steer_trim_deg=<deg>' (+ = left).")
             input('Rover on the start mark, speaker on, nobody within 1 m of either. Enter to start (Ctrl+C stops)...')
