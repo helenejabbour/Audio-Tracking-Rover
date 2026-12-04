@@ -153,15 +153,60 @@ class DemoTests(unittest.TestCase):
         clipped = dict(far, A=60., clip_frac=.5)
         self.assertEqual(demo.decide(clipped, self.cfg, {})['kind'], 'arrive')
 
-    def test_simulated_room_success_rate(self):
+    def sim(self, argv, n, seed=9000):
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'Tools'))
         import demo_sim
-        a = types.SimpleNamespace(volume=.6, no_room=False, horn_offset=None, slip=None, d_stop=.3,
-                                  r_min=1.2, r_max=2., beta_max=50., aim=25.)
-        rows = [demo_sim.trial(9000+i, a, dict(demo.DEFAULTS, wheelbase_m=.138)) for i in range(30)]
-        ok = sum(r['outcome'] == 'arrived' and abs(r['final_r']-.3) <= .12 and abs(r['final_b']) <= 25
-                 and r['min_clear'] > 0 for r in rows)
-        self.assertGreaterEqual(ok, 28)
+        a = demo_sim.parser().parse_args(argv)
+        cfg = demo_sim.make_cfg(a)
+        return [demo_sim.trial(seed+i, a, cfg) for i in range(n)]
+
+    def ok(self, r):
+        return (r['outcome'] == 'arrived' and abs(r['final_r']-.3) <= .12 and abs(r['final_b']) <= 25
+                and r['min_clear'] > 0)
+
+    def test_simulated_room_success_rate(self):
+        rows = self.sim(['--aim', '25'], 20)
+        self.assertGreaterEqual(sum(map(self.ok, rows)), 19)
+
+    def test_speedy_success_rate(self):
+        rows = self.sim(['--aim', '25', '--speedy'], 20)
+        self.assertGreaterEqual(sum(map(self.ok, rows)), 18)
+        self.assertEqual(sum(r['min_clear'] <= 0 for r in rows), 0)
+
+    def test_speedy_follow_keeps_up(self):
+        rows = self.sim(['--aim', '20', '--follow', '--speedy', '--after-arrival', '--target', 'stopgo',
+                         '--target-speed', '0.05', '--follow-s', '160'], 4)
+        self.assertEqual(sum(r['min_clear'] <= 0 for r in rows), 0)
+        self.assertTrue(all(r['r_max'] < 1.2 for r in rows))
+        self.assertTrue(all(r['target_moved'] > 1.0 for r in rows))
+
+    def test_speedy_with_real_classes(self):
+        """Real Esp (byte-level firmware emulation) and real Car (dry) through scan -> track -> scan."""
+        esp = fake_esp(lambda phi: 60.*math.exp(-.35*((phi-15.)/60.)**2))
+        cfg = dict(self.cfg, settle_ms=300, speedy_settle_ms=150, speedy_max_s=.3, A_stop=200., max_cycles=2,
+                   speed_fwd_mps=.08)
+        car = demo.Car(cfg, demo.load_base(), dry=True)
+        lines = []
+        res = demo.run_demo(esp, car, cfg, speedy=True, say=lines.append)
+        text = '\n'.join(lines)
+        self.assertIn('>> tracking while driving', text)
+        self.assertIn('<< stopped (leg limit)', text)
+        self.assertIn('S150', esp.ser.commands)                 # tracking settle sent ...
+        self.assertIn('S300', esp.ser.commands[esp.ser.commands.index('S150'):])   # ... and restored after
+        self.assertIn('D30', esp.ser.commands)
+        self.assertEqual(res['outcome'], 'max_cycles')
+
+    def test_pair_estimate(self):
+        c2 = -.35
+        for beta, phi_c in [(0., 0.), (12., 0.), (-20., -5.), (25., 30.)]:
+            lnA = lambda phi: math.log(80.)+c2*((phi-beta)/60.)**2
+            pair = {'phi_m': phi_c-30., 'phi_p': phi_c+30., 'Am': math.exp(lnA(phi_c-30.)),
+                    'Ap': math.exp(lnA(phi_c+30.)), 'flags': 1}
+            b, a = demo.pair_estimate(pair, c2)
+            self.assertAlmostEqual(b, beta, delta=.5)
+            self.assertAlmostEqual(a, 80., delta=.5)
+        self.assertIsNone(demo.pair_estimate(dict(pair, flags=3), c2))     # clipped pair
+        self.assertEqual(demo.clamp_c2(.2), -.35)                           # flat sweep -> typical curvature
 
 
 if __name__ == '__main__':
