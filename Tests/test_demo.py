@@ -208,6 +208,57 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(moves[0][1], 0.)                     # straight ahead, bearing ignored far away
         self.assertIn('keeping the start heading', ' '.join(lines))
 
+    def far_replay(self, seq, **over):
+        """run_demo on scripted sweeps [(beta, A, contrast, edge, unsure)]; returns (moves, say lines)."""
+        it = iter(seq)
+        lines, moves = [], []
+
+        class Esp:
+            simulated = True
+            def set(self, **k): pass
+
+        def analyze(c, cfg, stats=None):
+            b, A, con, edge, uns = c
+            return {'ok': True, 'beta': b, 'beta_scan': b+cfg['horn_zero_deg'], 'A': A, 'contrast': con,
+                    'edge': edge, 'unsure': uns, 'clip_frac': 0., 'n': 48}
+        cfg = dict(self.cfg, A_stop=67.91, A_far=24.04, d_far_m=1., range_exponent=.863, max_cycles=len(seq), **over)
+        orig = demo.scan, demo.analyze
+        demo.scan = lambda esp, cfg, reverse=False, **k: (next(it), {'pairs': 12, 'valid': 12, 'clipped': 0,
+                                                                      'max_pp': 900, 'timeouts': 0})
+        demo.analyze = analyze
+        try:
+            car = demo.Car(cfg, demo.load_base(), dry=True)
+            car.move = lambda d, st, reverse=False: moves.append((d, st, reverse))
+            demo.run_demo(Esp(), car, cfg, say=lines.append)
+        finally:
+            demo.scan, demo.analyze = orig
+        return moves, lines
+
+    def test_far_falling_loudness_turns_toward_clearest_side(self):
+        # rover1 4 Dec 17:01: aimed ~20 deg right of the beacon, loudness fell while driving blind
+        seq = [(18.2, 14.5, 1.29, False, False), (-0.7, 14.3, 1.37, False, False), (-32.2, 12.9, 1.17, False, False)]
+        moves, lines = self.far_replay(seq)
+        self.assertEqual([m[1] for m in moves[:2]], [0., 0.])
+        self.assertGreater(moves[2][1], 30.)                  # full-lock left turn (+18 deg was the clearest off-axis)
+        self.assertIn('loudness fell', ' '.join(lines))
+
+    def test_far_bearings_used_when_spots_agree(self):
+        seq = [(20., 14.5, 1.5, False, False), (24., 15.5, 1.6, False, False), (22., 16.5, 1.5, False, False)]
+        moves, lines = self.far_replay(seq)
+        self.assertEqual(moves[0][1], 0.)
+        self.assertGreater(moves[2][1], 0.)                   # third agreeing clear sweep: steer left
+        self.assertIn('clear sweeps agree', ' '.join(lines))
+        moves, _ = self.far_replay([(20., 14.5, 1.2, False, False), (24., 15.5, 1.2, False, False),
+                                    (22., 16.5, 1.2, False, False)])
+        self.assertEqual([m[1] for m in moves], [0., 0., 0.])  # low contrast: not trusted, still blind
+
+    def test_far_blind_leg_is_bounded(self):
+        seq = [(b, 14.5+.6*i, 1.2, False, False) for i, b in enumerate([30., -20., 25., 28.])]
+        moves, lines = self.far_replay(seq)
+        self.assertEqual([m[1] for m in moves[:3]], [0., 0., 0.])
+        self.assertIn('driven blind', ' '.join(lines))
+        self.assertNotEqual(moves[3][1], 0.)
+
     def test_flat_sweep_is_unsure_not_edge(self):
         caps = [(float(a), 20.*(1+.004*abs(a))) for a in range(-60, 61, 20) for _ in range(4)]   # U-shaped
         s = demo.analyze(caps, self.cfg)

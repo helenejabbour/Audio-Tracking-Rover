@@ -238,7 +238,7 @@ class FakeCar:
         ds = self.v*h
         self.w.pose = np.array([x+ds*math.cos(th), y+ds*math.sin(th), th+ds*math.tan(self.delta)/self.w.L])
 
-    def go(self, steer_deg, pwm):
+    def go(self, steer_deg, pwm, preload=False):
         self.delta = self.wheel(steer_deg)
         self.v = self.true_speed(pwm)
 

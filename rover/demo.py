@@ -52,7 +52,8 @@ DEFAULTS = {
     'speed_fwd_mps': None, 'speed_rev_mps': None,   # measured floor speed at drive_pwm (drive-test)
     'steer_max_deg': 35.,                           # full lock used for turns (table goes to 45)
     'steer_preload_deg': 10.,                       # approach every stop-and-go wheel angle from this far right
-    'steer_trim_deg': 2.6,                         # added to every wheel command; + = left (drive-test --steer)
+    'steer_trim_deg': 10.,                          # added to every wheel command; + = left. Rover1, 4 Dec: drive-test
+                                                    # with preload: +2.6 bent 53 cm into 14 cm right, +10 straight
     'reverse_turn_within_m': 1.0,                   # big corrections inside this range are reverse-turns
     'horn_offset_m': 0.13,                          # horn pivot ahead of the rear axle
     'step_frac': 0.6,                               # drive this fraction of (rho_hat - d_stop)
@@ -84,6 +85,14 @@ DEFAULTS = {
     # run --start-m D: loudness rises only within ~0.5 m on rover1, so it cannot end the straight leg. With the
     # start distance known, odometry drives straight until close_leg_m short of the beacon; acoustics finish it.
     'start_m': 0., 'close_leg_m': .7, 'close_max_step_m': .15,
+    # Rover1 4 Dec 17:01: start aim ~20 deg off, the blind leg drove 1.4 m while loudness FELL 14.5 -> 11-13.6.
+    # Three guards on the blind (far, keep-heading) leg:
+    'far_blind_max_m': 1.05,                        # no --start-m: at most this much blind straight driving, then
+                                                    # steer on fused bearings (with --start-m the leg is start_m-close_leg_m)
+    'far_agree_n': 3, 'far_agree_deg': 10.,         # far bearings steer once this many clear sweeps from different
+    'far_min_contrast': 1.4,                        # spots agree within +-far_agree_deg (room frame); clear = this contrast
+    'trend_min_m': .6, 'trend_ratio': .95,          # after this much blind travel, loudness (mean of the last two) below
+                                                    # trend_ratio x the leg's first reading: the beacon is not ahead
     'clip_arrive_min_frac': .5,                     # clipping means "arrived" only when already this loud (x A_stop):
                                                     # far-away clipping on rover1 is electrical spikes, not sound
     'sweep_while_moving': 0,                        # 1 = full sweeps while creeping (fails on rover1: motor noise /
@@ -221,6 +230,7 @@ class Car:
     def __init__(self, cfg, base, dry=False):
         self.cfg, self.base, self.dry = cfg, base, dry
         self.front = self.back = None
+        self.travel_m = 0.                              # commanded stop-and-go travel (reported if interrupted)
         if not dry:
             from .hardware import open_picar
             self.front, self.back = open_picar(base['hardware']['picar_database'])
@@ -235,6 +245,7 @@ class Car:
     def steer(self, steer_deg, preload=False):
         """preload: first go steer_preload_deg further right, then back, so the linkage slack is always taken
         up from the same side (rover1: trim +4.6 and +8 drove the same path when approached from the left)."""
+        self._steer_cmd = steer_deg
         if self.front is None:
             return
         pre = self.cfg.get('steer_preload_deg', 0.)
@@ -252,6 +263,7 @@ class Car:
     def move(self, distance_m, steer_deg, reverse=False):
         fwd, rev = drive_speeds(self.cfg, self.base)
         seconds = abs(distance_m)/(rev if reverse else fwd)
+        self.travel_m += abs(distance_m)
         if self.dry:
             return seconds
         try:
@@ -273,11 +285,16 @@ class Car:
         fwd, _ = drive_speeds(self.cfg, self.base)
         return fwd*table_speed(self.base, pwm)/table_speed(self.base, self.cfg['drive_pwm'])
 
-    def go(self, steer_deg, pwm):
-        """Keep driving forward (non-blocking) until the next go() or stop()."""
+    def go(self, steer_deg, pwm, preload=False):
+        """Keep driving forward (non-blocking) until the next go() or stop(). preload (open-loop straight creeps):
+        take up the linkage slack from the right as in move() and drive-test, where the trim was measured, unless
+        the car is already rolling at this wheel angle."""
         if self.dry:
             return
-        self.steer(steer_deg)
+        if preload and (getattr(self, '_steer_cmd', None) != steer_deg or not getattr(self, '_pwm', 0)):
+            self.steer(steer_deg, preload=True)
+        else:
+            self.steer(steer_deg)
         self.back.forward()
         kick = self.cfg.get('cruise_kick_pwm', 0)
         if not getattr(self, '_pwm', 0) and kick > pwm:      # from rest: short kick so a low PWM starts
@@ -465,6 +482,41 @@ def decide(s, cfg, state):
     steer = align if abs(align) > abs(pursuit) else pursuit
     steer = float(np.clip(steer, -cfg['steer_max_deg'], cfg['steer_max_deg']))
     return {'kind': 'drive', 'reverse': False, 'steer': steer, 'dist': step, 'rho': r}
+
+
+def far_reading(s, psi, travel, cfg):
+    """One far sweep in the room frame; clear = a real peak with enough contrast (direct sound over the room)."""
+    clear = not (s['edge'] or s.get('unsure')) and s.get('contrast', 0.) >= cfg['far_min_contrast']
+    return {'theta': psi+s['beta'], 'beta': s['beta'], 'A': s['A'], 'travel': travel, 'clear': clear,
+            'contrast': s.get('contrast', 0.), 'weak': bool(s['edge'] or s.get('unsure'))}
+
+
+def far_agreed(hist, cfg):
+    """Room-frame bearing (median) when the last far_agree_n clear sweeps, all from the last far_agree_n+1 spots,
+    agree within +-far_agree_deg; else None."""
+    n = int(cfg['far_agree_n'])
+    clear = [h['theta'] for h in hist[-(n+1):] if h['clear']]
+    if len(clear) < n:
+        return None
+    th = clear[-n:]
+    return float(np.median(th)) if max(th)-min(th) <= 2*cfg['far_agree_deg'] else None
+
+
+def loudness_falling(leg, cfg):
+    """Blind-leg readings [far_reading]: True when, after trend_min_m of travel, the mean of the last two loudness
+    readings is below trend_ratio x the first. Heading at the beacon from rho, A ~ rho^-n must rise
+    ((1.8/1.1)^0.86 = 1.5x over 0.7 m); a fall means the beacon is off to the side or behind."""
+    if len(leg) < 3 or leg[-1]['travel']-leg[0]['travel'] < cfg['trend_min_m']:
+        return False
+    return float(np.mean([h['A'] for h in leg[-2:]])) < cfg['trend_ratio']*leg[0]['A']
+
+
+def off_axis_pick(hist):
+    """Loudness fell while driving straight, so the range is not shrinking (d rho/ds = -cos beta): the beacon is
+    well off to the side. Which side: the clearest (most contrast) reading at least 15 deg off; if none, the
+    reading furthest off. Returns its room-frame bearing."""
+    side = [h for h in hist if abs(h['beta']) >= 15.]
+    return (max(side, key=lambda h: h['contrast']) if side else max(hist, key=lambda h: abs(h['beta'])))['theta']
 
 
 def fuse(s, cfg, state, say=print):
@@ -665,7 +717,7 @@ def track(esp, car, cfg, c2, beta_scan, say=print, log=None, stop_frac=None, cru
         keep_moving = cruise and outcome in ('lost', 'limit')
     finally:
         if keep_moving:
-            car.go(0., cfg['cruise_creep_pwm'])
+            car.go(0., cfg['cruise_creep_pwm'], preload=True)
             set_moving(car, cfg['cruise_creep_pwm'])
         else:
             car.stop()
@@ -762,7 +814,7 @@ def creep_scan(esp, car, cfg, reverse, creep, stop_level=None):
             set_moving(car, 0)
 
     if creep:
-        car.go(0., cfg['cruise_creep_pwm'])
+        car.go(0., cfg['cruise_creep_pwm'], preload=True)
         set_moving(car, cfg['cruise_creep_pwm'])
     elif car_moving(car):
         car.stop()
@@ -1005,6 +1057,36 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
         else:
             far = (cfg['far_straight'] and not speedy and math.isfinite(s['A'])
                    and s['A'] < cfg['trust_frac']*cfg['A_stop'])
+        far = far and not state.get('blind_done')
+        why_far, trusted = '', False
+        if far:
+            psi = state.get('psi', 0.)
+            fh = state['far_hist'] = state.get('far_hist', [])+[far_reading(s, psi, travel, cfg)]
+            agreed = far_agreed(fh, cfg)
+            if agreed is not None:
+                far, why_far, trusted = False, 'agree', True
+                say(f"  far, but the last {int(cfg['far_agree_n'])} clear sweeps agree (room frame): steering on "
+                    f"{agreed-psi:+.0f} deg")
+                s = dict(s, beta=agreed-psi, beta_scan=agreed-psi+cfg['horn_zero_deg'], edge=False, unsure=False)
+            elif loudness_falling(fh, cfg):
+                far, why_far = False, 'falling'
+                state['blind_done'] = True
+                side = math.copysign(1., off_axis_pick(fh)-psi)
+                first, last2 = fh[0]['A'], float(np.mean([h['A'] for h in fh[-2:]]))
+                say(f"  loudness fell {first:.1f} -> {last2:.1f} over {fh[-1]['travel']-fh[0]['travel']:.2f} m: the beacon "
+                    f"is well off to the side; turning {cfg['edge_turn_deg']:.0f} deg {'left' if side > 0 else 'right'} "
+                    f"(clearest off-axis reading), then steering on fused bearings")
+                # Same as a past-edge reading: the angle is unknown but large, turn a fixed amount and look again.
+                s = dict(s, beta=side*60., beta_scan=side*60.+cfg['horn_zero_deg'], edge=True, unsure=False)
+                trusted = True
+                state['hist'] = [(h['theta'], cfg['unsure_weight'] if h['weak'] else 1., h['weak'])
+                                 for h in fh[:-1]][-(int(cfg['fuse_n'])-1):]
+            elif not cfg['start_m'] and fh[-1]['travel']-fh[0]['travel'] >= cfg['far_blind_max_m']-1e-9:
+                far, why_far = False, 'blind_max'
+                state['blind_done'] = True
+                say(f"  {cfg['far_blind_max_m']:.2f} m driven blind: steering on fused bearings from here")
+                state['hist'] = [(h['theta'], cfg['unsure_weight'] if h['weak'] else 1., h['weak'])
+                                 for h in fh[:-1]][-(int(cfg['fuse_n'])-1):]
         if far:
             state['hist'], probe = [], False
             r = rho_hat(cfg, s['A'])
@@ -1018,6 +1100,9 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
             else:
                 say(f"  far (loudness {s['A']:.1f} < {cfg['trust_frac']*cfg['A_stop']:.1f}): bearing not reliable "
                     f"here, keeping the start heading")
+        elif trusted:
+            probe = False
+            act = decide(s, cfg, state)
         else:
             s, probe = fuse(s, cfg, state, say)
             if probe:
@@ -1031,7 +1116,7 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
         state['last_act'], state['last_beta'] = act, s['beta']
         if log:
             log({'cycle': cycles, **{k: v for k, v in s.items() if k != 'profile'}, **stats, 'raw_beta': raw_beta,
-                 'psi': state.get('psi', 0.), **{f'act_{k}': v for k, v in act.items()}})
+                 'psi': state.get('psi', 0.), 'far_guard': why_far, **{f'act_{k}': v for k, v in act.items()}})
         if act['kind'] == 'arrive':
             esp.set(delta=1., center=float(np.clip(s['beta_scan'], -60, 60)))   # horn looks at the beacon
             say(f"  ARRIVED: loudness {s['A']:.1f} >= {cfg['arrive_frac']*cfg['A_stop']:.1f} (stop level), "
@@ -1313,7 +1398,8 @@ def cmd_run(args, cfg, base):
                           continuous=args.continuous,
                           log=lambda r: rows.append({'t_s': time.monotonic()-t0, **r}))
     except KeyboardInterrupt:
-        result = {'outcome': 'interrupted'}
+        result = {'outcome': 'interrupted', 'travel_m': car.travel_m,
+                  'cycles': max([r['cycle'] for r in rows if isinstance(r.get('cycle'), int)], default='?')}
         print('\ninterrupted: motors stopped')
     finally:
         car.close()
