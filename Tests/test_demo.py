@@ -229,6 +229,17 @@ class DemoTests(unittest.TestCase):
             k = next((i for i, l in enumerate(r['log']) if 'finishing like run' in l), len(r['log']))
             self.assertFalse(any('[scan' in l or 'drive:' in l for l in r['log'][:k]))
 
+    def test_trim_fit_handles_weak_wheel_response(self):
+        L, k0 = .138, 2*-.05/.55**2                     # 5 cm right over 55 cm at trim 0
+        trim, gain, how = demo.fit_trim([{'trim': 0., 'kappa': k0}], L)
+        self.assertEqual(how, 'nominal')
+        self.assertAlmostEqual(trim, 2.6, places=1)
+        k1 = k0+.3*math.radians(2.6)/L                  # wheels follow the servo only 0.3x: still drifts at +2.6
+        trim, gain, how = demo.fit_trim([{'trim': 0., 'kappa': k0}, {'trim': 2.6, 'kappa': k1}], L)
+        self.assertEqual(how, 'fit')
+        self.assertAlmostEqual(gain, .3, places=2)
+        self.assertAlmostEqual(trim, 2.6/.3, places=1)
+
     def test_continuous_start_m(self):
         rows = self.sim(['--corridor', '4', '--horn-sigma', '50', '--horn-floor', '.2', '--r-min', '1.9', '--r-max', '2.1',
                          '--beta-max', '8', '--aim', '10', '--trimmed', '--rev-lobes', '.5', '--set', 'start_m=2.0',

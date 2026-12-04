@@ -1100,11 +1100,31 @@ def cmd_wheels(args, cfg, base):
         car.close()
 
 
+def fit_trim(tests, L):
+    """Straight-drive tests [{trim, kappa}] -> trim that drives straight.
+    A constant wheel error d bends the path into an arc of curvature kappa = 2 y / x^2 = tan(d) / L. Wheels that do
+    not follow the servo 1:1 (linkage slack, a weak servo, rear motors pushing unequally) make the effective gain
+    b = d kappa / d trim differ from the nominal 1/L per rad (or even flip sign), so with two or more trims fit
+    kappa = a + b trim and solve kappa = 0; with one, assume the nominal gain."""
+    t = np.array([e['trim'] for e in tests], float)
+    k = np.array([e['kappa'] for e in tests], float)
+    nominal = math.radians(1.)/L                       # curvature per degree of trim if the wheels follow 1:1
+    if len(t) >= 2 and np.ptp(t) >= 1.:
+        b, a = np.polyfit(t, k, 1)
+        if b > .1*nominal:                             # more left trim must curve the path more to the left
+            return float(-a/b), float(b/nominal), 'fit'
+        return float(t[-1]-math.degrees(math.atan(L*k[-1]))), float(b/nominal), 'bad-fit'
+    return float(t[-1]-math.degrees(math.atan(L*k[-1]))), 1., 'nominal'
+
+
 def cmd_drive_test(args, cfg, base):
+    if args.trim is not None:
+        cfg = dict(cfg, steer_trim_deg=args.trim)      # this test only; the fit below decides what is saved
     car = Car(cfg, base, dry=False)
     try:
         print(f"driving {'backward' if args.reverse else 'forward'} {args.seconds:.1f} s at PWM {cfg['drive_pwm']}, "
-              f"wheels {args.steer:+.0f} deg. Mark the start position (rear axle or a wheel).")
+              f"wheels {args.steer:+.0f} deg, trim {cfg['steer_trim_deg']:+.1f} deg (servo {car.servo(args.steer)}). "
+              f"Mark the start position (rear axle or a wheel).")
         input('Enter to go...')
         car.steer(args.steer)
         time.sleep(cfg['servo_wait_s'])
@@ -1127,11 +1147,28 @@ def cmd_drive_test(args, cfg, base):
             if side and x > .1:
                 # constant wheel-angle error d bends the path into an arc: y = x^2 tan(d) / (2 L)
                 L = cfg.get('wheelbase_m', .138)
-                pull = math.degrees(math.atan(2*L*(float(side)/100)/(x*x)))
-                trim = round(cfg.get('steer_trim_deg', 0.)-pull, 1)
-                print(f'wheels pull {pull:+.1f} deg at "straight" -> steer_trim_deg {trim:+.1f} (was '
-                      f'{cfg.get("steer_trim_deg", 0.):+.1f}). Repeat the test to confirm a straight run.')
-                save_cal({'steer_trim_deg': trim}, args.cal)
+                y = float(side)/100
+                used = float(cfg.get('steer_trim_deg', 0.))
+                tests = [] if args.reset else load_cal(args.cal).get('straight_tests', [])
+                tests = (tests+[{'trim': used, 'x': round(x, 3), 'y': round(y, 3), 'kappa': round(2*y/(x*x), 4),
+                                 'pwm': int(cfg['drive_pwm']), 'when': time.strftime('%Y-%m-%d %H:%M')}])[-6:]
+                trim, gain, how = fit_trim(tests, L)
+                trim = round(float(np.clip(trim, -15., 15.)), 1)
+                pull = math.degrees(math.atan(2*L*y/(x*x)))
+                print(f'path bent {pull:+.1f} deg of wheel angle at trim {used:+.1f}  ({len(tests)} straight tests on file)')
+                if how == 'fit':
+                    print(f'fit over trims {sorted({e["trim"] for e in tests})}: wheels respond {gain:.2f}x the '
+                          f'nominal -> steer_trim_deg {trim:+.1f}')
+                elif how == 'bad-fit':
+                    print(f'tests disagree (more left trim did not bend the path left, gain {gain:+.2f}x): one-test '
+                          f'estimate steer_trim_deg {trim:+.1f}. Check the floor/marks; start the fit over '
+                          f'with --reset if the rover was changed.')
+                else:
+                    print(f'one test, nominal wheel response -> steer_trim_deg {trim:+.1f}. For a fit that also '
+                          f'measures how much the wheels respond, run once more with a different trim, e.g. '
+                          f'--trim {used+5:+.0f}.')
+                save_cal({'steer_trim_deg': trim, 'straight_tests': tests}, args.cal)
+                print('Confirm with one more drive-test (no --trim): the offset should be within ~1 cm.')
 
 
 def repeated_scans(args, cfg, n):
@@ -1296,6 +1333,8 @@ def main(argv=None):
     w = sub.add_parser('wheels'); w.add_argument('--steer', type=float, default=30.)
     d = sub.add_parser('drive-test'); d.add_argument('--seconds', type=float, default=2.)
     d.add_argument('--steer', type=float, default=0.); d.add_argument('--reverse', action='store_true')
+    d.add_argument('--trim', type=float, default=None, help='steer_trim_deg for this test only (for the trim fit)')
+    d.add_argument('--reset', action='store_true', help='forget earlier straight tests before fitting the trim')
     for name, n in [('scan', 1), ('calib-zero', 5), ('calib-stop', 4), ('calib-far', 4)]:
         s = sub.add_parser(name); s.add_argument('--n', type=int, default=n); s.add_argument('--verbose', action='store_true')
         if name in ('calib-stop', 'calib-far'):
