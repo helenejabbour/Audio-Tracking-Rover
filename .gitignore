@@ -20,3 +20,6 @@ Runs/**/*_t1_approach_sim/traces.csv
 !Runs/README.md
 !Runs/*/README.md
 !Runs/**/REPORT.md
+!repro/README.md
+# repro/run_all.py output (regenerated)
+repro/out/
