@@ -240,6 +240,13 @@ class DemoTests(unittest.TestCase):
         self.assertAlmostEqual(gain, .3, places=2)
         self.assertAlmostEqual(trim, 2.6/.3, places=1)
 
+    def test_trim_fit_brackets_nonlinear_slack(self):
+        L = .138
+        tests = [{'trim': 6., 'kappa': -.68}, {'trim': 7.9, 'kappa': .52}, {'trim': 0., 'kappa': -.32}]
+        trim, gain, how = demo.fit_trim(tests, L)
+        self.assertEqual(how, 'bracket')
+        self.assertAlmostEqual(trim, 6+1.9*.68/1.2, places=2)
+
     def test_continuous_start_m(self):
         rows = self.sim(['--corridor', '4', '--horn-sigma', '50', '--horn-floor', '.2', '--r-min', '1.9', '--r-max', '2.1',
                          '--beta-max', '8', '--aim', '10', '--trimmed', '--rev-lobes', '.5', '--set', 'start_m=2.0',

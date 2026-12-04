@@ -1117,6 +1117,16 @@ def fit_trim(tests, L):
     t = np.array([e['trim'] for e in tests], float)
     k = np.array([e['kappa'] for e in tests], float)
     nominal = math.radians(1.)/L                       # curvature per degree of trim if the wheels follow 1:1
+    neg, pos = np.flatnonzero(k < 0), np.flatnonzero(k > 0)
+    if len(neg) and len(pos):
+        # Tests on both sides of straight: the response through the slack is not linear (rover1: servo 84 -> 82
+        # swung the path 8x the nominal), so interpolate between the closest pair that brackets straight.
+        i, j = min(((i, j) for i in neg for j in pos if t[i] != t[j]), key=lambda ij: abs(t[ij[0]]-t[ij[1]]),
+                   default=(None, None))
+        if i is not None:
+            b = (k[j]-k[i])/(t[j]-t[i])
+            if b > 0:
+                return float(t[i]-k[i]/b), float(b/nominal), 'bracket'
     if len(t) >= 2 and np.ptp(t) >= 1.:
         b, a = np.polyfit(t, k, 1)
         if b > .1*nominal:                             # more left trim must curve the path more to the left
@@ -1157,21 +1167,29 @@ def cmd_drive_test(args, cfg, base):
                 L = cfg.get('wheelbase_m', .138)
                 y = float(side)/100
                 used = float(cfg.get('steer_trim_deg', 0.))
+                pre = float(cfg.get('steer_preload_deg', 0.))
                 tests = [] if args.reset else load_cal(args.cal).get('straight_tests', [])
-                tests = (tests+[{'trim': used, 'x': round(x, 3), 'y': round(y, 3), 'kappa': round(2*y/(x*x), 4),
+                tests = [e for e in tests if e.get('preload', 0.) == pre]   # slack: only same-side approaches
+                tests = (tests+[{'trim': used, 'preload': pre, 'x': round(x, 3), 'y': round(y, 3), 'kappa': round(2*y/(x*x), 4),
                                  'pwm': int(cfg['drive_pwm']), 'when': time.strftime('%Y-%m-%d %H:%M')}])[-6:]
                 trim, gain, how = fit_trim(tests, L)
                 trim = round(float(np.clip(trim, -15., 15.)), 1)
+                if abs(y) <= .01:
+                    trim, how = used, 'straight'
+                    print(f'within 1 cm of the line: keeping steer_trim_deg {used:+.1f}')
                 pull = math.degrees(math.atan(2*L*y/(x*x)))
                 print(f'path bent {pull:+.1f} deg of wheel angle at trim {used:+.1f}  ({len(tests)} straight tests on file)')
-                if how == 'fit':
+                if how == 'bracket':
+                    print(f'interpolated between the closest tests either side of straight: wheels respond {gain:.2f}x '
+                          f'the nominal there -> steer_trim_deg {trim:+.1f} (servo {Car(dict(cfg, steer_trim_deg=trim), base, dry=True).servo(0.)})')
+                elif how == 'fit':
                     print(f'fit over trims {sorted({e["trim"] for e in tests})}: wheels respond {gain:.2f}x the '
                           f'nominal -> steer_trim_deg {trim:+.1f}')
                 elif how == 'bad-fit':
                     print(f'tests disagree (more left trim did not bend the path left, gain {gain:+.2f}x): one-test '
                           f'estimate steer_trim_deg {trim:+.1f}. Check the floor/marks; start the fit over '
                           f'with --reset if the rover was changed.')
-                else:
+                elif how == 'nominal':
                     print(f'one test, nominal wheel response -> steer_trim_deg {trim:+.1f}. For a fit that also '
                           f'measures how much the wheels respond, run once more with a different trim, e.g. '
                           f'--trim {used+5:+.0f}.')
