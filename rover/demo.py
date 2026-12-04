@@ -73,7 +73,7 @@ DEFAULTS = {
     # same spot repeats the same error, one taken 15+ cm away is independent. So bearings are fused across spots.
     'fuse_beyond_m': 1.2,                           # estimated range beyond which sweeps are fused (median of the last fuse_n)
     'fuse_n': 3,
-    'unsure_weight': .3,                            # weight of a sweep with no clear maximum / past-edge reading
+    'unsure_weight': .3,                            # (unused since 4 Dec: fusion picks the most confident sweep)
     'probe_step_m': .2,                             # first look unsure: step this far straight and look again
     'edge_min_ratio': 1.25,                         # no-maximum sweep is a real edge only if its loud end beats the other by this
     'edge_turn_deg': 30.,                           # turn for a (fused) past-edge reading
@@ -91,6 +91,8 @@ DEFAULTS = {
                                                     # steer on fused bearings (with --start-m the leg is start_m-close_leg_m)
     'far_agree_n': 3, 'far_agree_deg': 10.,         # far bearings steer once this many clear sweeps from different
     'far_min_contrast': 1.4,                        # spots agree within +-far_agree_deg (room frame); clear = this contrast
+    'guess_step_m': .15,                            # unreliable bearing (far blind leg, no clear peak): still steer on the
+    'guess_turn_frac': .5, 'guess_max_turn_deg': 20.,   # best guess, but only this far, turning by this fraction of it (capped)
     'trend_min_m': .6, 'trend_ratio': .95,          # after this much blind travel, loudness (mean of the last two) below
                                                     # trend_ratio x the leg's first reading: the beacon is not ahead
     'clip_arrive_min_frac': .5,                     # clipping means "arrived" only when already this loud (x A_stop):
@@ -488,7 +490,15 @@ def far_reading(s, psi, travel, cfg):
     """One far sweep in the room frame; clear = a real peak with enough contrast (direct sound over the room)."""
     clear = not (s['edge'] or s.get('unsure')) and s.get('contrast', 0.) >= cfg['far_min_contrast']
     return {'theta': psi+s['beta'], 'beta': s['beta'], 'A': s['A'], 'travel': travel, 'clear': clear,
-            'contrast': s.get('contrast', 0.), 'weak': bool(s['edge'] or s.get('unsure'))}
+            'contrast': s.get('contrast', 0.), 'weak': bool(s['edge'] or s.get('unsure')),
+            'edge': bool(s['edge']), 'unsure': bool(s.get('unsure'))}
+
+
+def most_confident(hist):
+    """The reading to steer on from the last few spots: the highest contrast (peak over floor of the sweep, i.e.
+    direct sound over the room), unsure or not; the latest wins a tie. Not an average: readings from different
+    spots that disagree are different echoes, and their mean points at neither."""
+    return max(reversed(hist), key=lambda h: h['contrast'])
 
 
 def far_agreed(hist, cfg):
@@ -519,34 +529,121 @@ def off_axis_pick(hist):
     return (max(side, key=lambda h: h['contrast']) if side else max(hist, key=lambda h: abs(h['beta'])))['theta']
 
 
-def fuse(s, cfg, state, say=print):
-    """Far away, combine this sweep with the last ones taken at other spots (room-fixed directions via the
-    dead-reckoned heading state['psi']): weighted mean of two, weighted median of three, unsure/edge sweeps
-    down-weighted. Returns (sweep with the fused bearing, probe) where probe = first look unsure: step and look."""
-    r = rho_hat(cfg, s['A'])
-    weak = bool(s['edge'] or s.get('unsure'))
-    w = cfg['unsure_weight'] if weak else 1.
-    psi = state.get('psi', 0.)
-    if not (math.isfinite(r) and r > cfg['fuse_beyond_m']):
-        state['hist'] = [(psi+s['beta'], w, weak)]     # close: the direct sound dominates, one sweep is enough
-        return s, False
-    hist = state['hist'] = (state.get('hist', [])+[(psi+s['beta'], w, weak)])[-int(cfg['fuse_n']):]
-    if len(hist) == 1:
-        return s, weak
-    use = [h for h in hist if not h[2]] or hist     # unsure/edge readings only count when nothing better exists
-    th = np.array([h[0] for h in use])
-    ws = np.array([h[1] for h in use])
-    if len(use) <= 2:
-        theta = float(np.sum(th*ws)/np.sum(ws))
+def best_guess(hist, cfg):
+    """Room-frame best guess from unreliable far readings [far_reading]: the most confident of the last fuse_n."""
+    return most_confident(hist[-int(cfg['fuse_n']):])['theta']
+
+
+def guess_move(beta, dist, cfg, r=float('nan')):
+    """Short drive toward an unreliable bearing: heading change guess_turn_frac x beta (capped at
+    guess_max_turn_deg) over dist, so a wrong guess costs little and the next sweep comes from a new spot."""
+    turn = float(np.clip(cfg['guess_turn_frac']*beta, -cfg['guess_max_turn_deg'], cfg['guess_max_turn_deg']))
+    L = cfg.get('wheelbase_m', .138)
+    steer = math.degrees(math.atan(L*math.radians(turn)/dist))
+    steer = float(np.clip(steer, -cfg['steer_max_deg'], cfg['steer_max_deg']))
+    return {'kind': 'drive', 'reverse': False, 'steer': steer, 'dist': dist, 'rho': r, 'guess_deg': beta}
+
+
+def far_policy(s, cfg, state, travel, say=print, final=False, speedy=False):
+    """Far-away handling shared by run (stop-and-go) and run --continuous, from one standing sweep.
+    state: psi (dead-reckoned heading), far_hist, hist (fusion), blind_done. Returns (sweep, why, act):
+      why 'far'      : bearing unreliable -> act = short step on the best guess (or straight, guess_step_m 0)
+      why 'agree'    : far, but clear sweeps from different spots agree -> sweep carries that bearing, act None
+      why 'falling'  : loudness fell on the blind leg -> act = fixed turn toward the clearest off-axis side
+      why 'blind_max': blind leg used up -> act None (steer on fused bearings)
+      why ''         : not far -> act None"""
+    leg = cfg['start_m']-cfg['close_leg_m']-travel        # odometry left on the straight leg (if start_m given)
+    if final:
+        far = False
+    elif cfg['start_m']:
+        far = cfg['far_straight'] and not speedy and leg > .02 and s['A'] < cfg['arrive_frac']*cfg['A_stop']
     else:
-        order = np.argsort(th)
-        cum = np.cumsum(ws[order])
-        theta = float(th[order][np.searchsorted(cum, cum[-1]/2.)])
-    beta = theta-psi
-    edge = all(h[2] for h in hist) and all(np.sign(h[0]-psi) == np.sign(beta) for h in hist)
-    say(f"  fused over {len(hist)} spots: bearing {beta:+.0f} deg"
-        f" (this sweep {s['beta']:+.0f}{', unsure' if weak else ''})")
-    return dict(s, beta=beta, beta_scan=beta+cfg['horn_zero_deg'], edge=edge, unsure=False), False
+        far = (cfg['far_straight'] and not speedy and math.isfinite(s['A'])
+               and s['A'] < cfg['trust_frac']*cfg['A_stop'])
+    far = far and not state.get('blind_done')
+    if not far:
+        return s, '', None
+    psi = state.get('psi', 0.)
+    fh = state['far_hist'] = state.get('far_hist', [])+[far_reading(s, psi, travel, cfg)]
+    seed = fh[:-1][-(int(cfg['fuse_n'])-1):]
+    agreed = far_agreed(fh, cfg)
+    if agreed is not None:
+        say(f"  far, but the last {int(cfg['far_agree_n'])} clear sweeps agree (room frame): steering on "
+            f"{agreed-psi:+.0f} deg")
+        return dict(s, beta=agreed-psi, beta_scan=agreed-psi+cfg['horn_zero_deg'], edge=False, unsure=False), 'agree', None
+    if loudness_falling(fh, cfg):
+        state['blind_done'] = True
+        side = math.copysign(1., off_axis_pick(fh)-psi)
+        first, last2 = fh[0]['A'], float(np.mean([h['A'] for h in fh[-2:]]))
+        say(f"  loudness fell {first:.1f} -> {last2:.1f} over {fh[-1]['travel']-fh[0]['travel']:.2f} m: the beacon "
+            f"is well off to the side; turning {cfg['edge_turn_deg']:.0f} deg {'left' if side > 0 else 'right'} "
+            f"(clearest off-axis reading), then steering on fused bearings")
+        # Same as a past-edge reading: the angle is unknown but large, turn a fixed amount and look again.
+        s = dict(s, beta=side*60., beta_scan=side*60.+cfg['horn_zero_deg'], edge=True, unsure=False)
+        state['hist'] = seed
+        return s, 'falling', decide(s, cfg, state)
+    if not cfg['start_m'] and fh[-1]['travel']-fh[0]['travel'] >= cfg['far_blind_max_m']-1e-9:
+        state['blind_done'] = True
+        say(f"  {cfg['far_blind_max_m']:.2f} m driven blind: steering on fused bearings from here")
+        state['hist'] = seed
+        return s, 'blind_max', None
+    state['hist'] = []
+    r = rho_hat(cfg, s['A'])
+    step = float(np.clip(cfg['step_frac']*((r if math.isfinite(r) else 1.)-cfg['d_stop_m']),
+                         cfg['min_step_m'], cfg['far_step_m']))
+    if cfg['start_m']:
+        step = float(np.clip(leg, cfg['min_step_m'], cfg['far_step_m']))
+    where = (f"straight leg ({leg*100:.0f} cm left)" if cfg['start_m'] else
+             f"far (loudness {s['A']:.1f} < {cfg['trust_frac']*cfg['A_stop']:.1f})")
+    if cfg['guess_step_m'] > 0:
+        g = best_guess(fh, cfg)-psi
+        say(f"  {where}: bearing unreliable, best guess {g:+.0f} deg "
+            f"(most confident of {min(len(fh), int(cfg['fuse_n']))} spots): short step")
+        return s, 'far', guess_move(g, min(step, cfg['guess_step_m']), cfg, r)
+    say(f"  {where}: bearing unreliable, keeping the start heading")
+    return s, 'far', {'kind': 'drive', 'reverse': False, 'steer': 0., 'dist': step, 'rho': r}
+
+
+def probe_move(s, cfg, say=print):
+    """First look with no clear peak: short step on the best guess (or straight, guess_step_m 0), look again."""
+    if cfg['guess_step_m'] > 0:
+        say(f"  no clear peak from this spot: short step on the best guess ({s['beta']:+.0f} deg) to look "
+            f"from another spot")
+        return guess_move(s['beta'], cfg['guess_step_m'], cfg, rho_hat(cfg, s['A']))
+    say('  no clear peak from this spot: stepping ahead to look from another spot')
+    return {'kind': 'drive', 'reverse': False, 'steer': 0., 'dist': cfg['probe_step_m'], 'rho': rho_hat(cfg, s['A'])}
+
+
+def fuse(s, cfg, state, say=print):
+    """Far away, steer on the most confident of this sweep and the last ones taken at other spots (room-fixed
+    directions via the dead-reckoned heading state['psi']), unsure or not; the sweep returned carries that
+    reading's bearing and its edge/unsure flags (unsure -> the caller drives a shorter step). Returns (sweep,
+    probe) where probe = first look unsure: step and look."""
+    r = rho_hat(cfg, s['A'])
+    psi = state.get('psi', 0.)
+    entry = {'theta': psi+s['beta'], 'beta': s['beta'], 'contrast': s.get('contrast', 0.),
+             'weak': bool(s['edge'] or s.get('unsure')), 'edge': bool(s['edge']), 'unsure': bool(s.get('unsure'))}
+    if not (math.isfinite(r) and r > cfg['fuse_beyond_m']):
+        state['hist'] = [entry]     # close: the direct sound dominates, one sweep is enough
+        return s, False
+    hist = state['hist'] = (state.get('hist', [])+[entry])[-int(cfg['fuse_n']):]
+    if len(hist) == 1:
+        return s, entry['weak']
+    best = most_confident(hist)
+    beta = best['theta']-psi
+    flag = ', past edge' if best['edge'] else ', unsure' if best['unsure'] else ''
+    say(f"  {len(hist)} spots: most confident {beta:+.0f} deg (contrast {best['contrast']:.2f}{flag}; "
+        f"this sweep {s['beta']:+.0f}, contrast {entry['contrast']:.2f})")
+    return dict(s, beta=beta, beta_scan=beta+cfg['horn_zero_deg'], edge=best['edge'], unsure=best['unsure'],
+                contrast=best['contrast']), False
+
+
+def shorten(act, dist):
+    """Same heading change over a shorter drive (unsure bearing: a wrong one costs less)."""
+    if act['kind'] != 'drive' or act['dist'] <= dist:
+        return act
+    k = math.tan(math.radians(act['steer']))*act['dist']/dist
+    return dict(act, dist=dist, steer=float(math.degrees(math.atan(k))))
 
 
 def heading_change(act, cfg):
@@ -838,15 +935,20 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
     near_frac = cfg['arrive_frac'] if finish else cfg['follow_stop_frac']
     near = near_frac*cfg['A_stop']
     fstate = {'psi': 0., 'hist': []}      # sweep fusion; cleared whenever the heading changes (tracking, turns)
-    if finish and cfg['start_m'] and cfg['far_straight']:
-        # Same as run --start-m: far bearings carry no direction on rover1, so one continuous straight drive
-        # (trim applied) to close_leg_m short of the beacon, then acoustics.
-        leg = cfg['start_m']-cfg['close_leg_m']
-        if leg > .02:
-            say(f"  straight leg: {leg*100:.0f} cm in one go at the start heading, then listening for direction")
-            car.move(leg, 0.)
-            set_moving(car, 0)
-            travel += leg
+
+    def step(act):
+        """Stop-and-go move, printed and dead-reckoned exactly as in run."""
+        nonlocal travel
+        verb = ('reverse-turn' if act['reverse'] else 'turn') if act['kind'] == 'turn' else 'drive'
+        extra = f", heading change ~{act['turn_deg']:+.0f} deg" if act['kind'] == 'turn' else ''
+        say(f"  {verb}: {act['dist']*100:.0f} cm, wheels {act['steer']:+.0f} deg{extra}")
+        car.move(act['dist'], act['steer'], reverse=act['reverse'])
+        set_moving(car, 0)
+        travel += act['dist']
+        fstate['psi'] += heading_change(act, cfg)
+
+    # run --continuous: the far phase (and the --start-m leg) is run's, standing sweeps and short best-guess steps
+    # with the same guards (far_policy); continuous driving starts once the bearing is trusted.
     c2 = None
     while cycles < max_cycles:
         if finish and travel > cfg['max_travel_m']:
@@ -884,13 +986,36 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
             lost = 0
             if s.get('c2') is not None:
                 c2 = s['c2']
-            # Sweeps are taken creeping straight (heading constant), each from a new spot: fuse them far away.
-            s, probe = fuse(s, cfg, fstate, say)
-            if probe:
-                say(f"  no clear peak: stepping {cfg['probe_step_m']*100:.0f} cm ahead to look from another spot")
-                car.move(cfg['probe_step_m'], 0.)
-                set_moving(car, 0)
-                continue
+            why_far, act = '', None
+            if finish:
+                s, why_far, act = far_policy(s, cfg, fstate, travel, say)
+                if log and why_far:
+                    log({'cycle': cycles, 'kind': 'far', 'far_guard': why_far, 'beta': s['beta'], 'A': s['A'],
+                         **({f'act_{k}': v for k, v in act.items()} if act else {})})
+                if act is not None:
+                    step(act)
+                    continue
+            if why_far != 'agree':
+                # Sweeps are taken creeping straight (heading constant), each from a new spot: fuse them far away.
+                s, probe = fuse(s, cfg, fstate, say)
+                if probe and finish:
+                    step(probe_move(s, cfg, say))
+                    continue
+                if finish and not probe and (s.get('unsure') or s['edge']) and s['A'] < near:
+                    # most confident reading is still unsure / past the edge: run's stop-and-go move, not a drive
+                    act = decide(s, cfg, fstate)
+                    if act['kind'] in ('drive', 'turn'):
+                        if s.get('unsure') and cfg['guess_step_m'] > 0 and act['kind'] == 'drive' \
+                                and act['dist'] > cfg['guess_step_m']:
+                            act = shorten(act, cfg['guess_step_m'])
+                            say(f"  unsure bearing: shorter step")
+                        step(act)
+                        continue
+                if probe:
+                    say(f"  no clear peak: stepping {cfg['probe_step_m']*100:.0f} cm ahead to look from another spot")
+                    car.move(cfg['probe_step_m'], 0.)
+                    set_moving(car, 0)
+                    continue
             beta_c = offaxis_correct(cfg, s['beta'])
             if abs(beta_c-s['beta']) >= 1:
                 say(f"  off-axis: steering on {beta_c:+.0f} deg (sweep over-reads past {cfg['cruise_offaxis_knee_deg']:.0f} deg)")
@@ -902,7 +1027,8 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
                 set_moving(car, 0)
                 say('  close behind the beacon: holding, horn locked on it')
         elif mode == 'track':
-            fstate['hist'] = []
+            # heading changes by an unknown amount while tracking: start a new room frame afterwards
+            fstate.update(hist=[], far_hist=[], psi=0.)
             leg_cfg = dict(cfg, max_travel_m=max(.2, cfg['max_travel_m']-travel)) if finish else cfg
             out, d, b, a = track(esp, car, leg_cfg, c2, b, say, log, stop_frac=near_frac, cruise=True)
             travel += d
@@ -1049,70 +1175,21 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
                 continue
         raw_beta = s['beta']
         state['last_A'] = s['A']
-        leg = cfg['start_m']-cfg['close_leg_m']-travel        # odometry left on the straight leg (if start_m given)
-        if final:
-            far = False
-        elif cfg['start_m']:
-            far = cfg['far_straight'] and not speedy and leg > .02 and s['A'] < cfg['arrive_frac']*cfg['A_stop']
-        else:
-            far = (cfg['far_straight'] and not speedy and math.isfinite(s['A'])
-                   and s['A'] < cfg['trust_frac']*cfg['A_stop'])
-        far = far and not state.get('blind_done')
-        why_far, trusted = '', False
-        if far:
-            psi = state.get('psi', 0.)
-            fh = state['far_hist'] = state.get('far_hist', [])+[far_reading(s, psi, travel, cfg)]
-            agreed = far_agreed(fh, cfg)
-            if agreed is not None:
-                far, why_far, trusted = False, 'agree', True
-                say(f"  far, but the last {int(cfg['far_agree_n'])} clear sweeps agree (room frame): steering on "
-                    f"{agreed-psi:+.0f} deg")
-                s = dict(s, beta=agreed-psi, beta_scan=agreed-psi+cfg['horn_zero_deg'], edge=False, unsure=False)
-            elif loudness_falling(fh, cfg):
-                far, why_far = False, 'falling'
-                state['blind_done'] = True
-                side = math.copysign(1., off_axis_pick(fh)-psi)
-                first, last2 = fh[0]['A'], float(np.mean([h['A'] for h in fh[-2:]]))
-                say(f"  loudness fell {first:.1f} -> {last2:.1f} over {fh[-1]['travel']-fh[0]['travel']:.2f} m: the beacon "
-                    f"is well off to the side; turning {cfg['edge_turn_deg']:.0f} deg {'left' if side > 0 else 'right'} "
-                    f"(clearest off-axis reading), then steering on fused bearings")
-                # Same as a past-edge reading: the angle is unknown but large, turn a fixed amount and look again.
-                s = dict(s, beta=side*60., beta_scan=side*60.+cfg['horn_zero_deg'], edge=True, unsure=False)
-                trusted = True
-                state['hist'] = [(h['theta'], cfg['unsure_weight'] if h['weak'] else 1., h['weak'])
-                                 for h in fh[:-1]][-(int(cfg['fuse_n'])-1):]
-            elif not cfg['start_m'] and fh[-1]['travel']-fh[0]['travel'] >= cfg['far_blind_max_m']-1e-9:
-                far, why_far = False, 'blind_max'
-                state['blind_done'] = True
-                say(f"  {cfg['far_blind_max_m']:.2f} m driven blind: steering on fused bearings from here")
-                state['hist'] = [(h['theta'], cfg['unsure_weight'] if h['weak'] else 1., h['weak'])
-                                 for h in fh[:-1]][-(int(cfg['fuse_n'])-1):]
-        if far:
-            state['hist'], probe = [], False
-            r = rho_hat(cfg, s['A'])
-            step = float(np.clip(cfg['step_frac']*((r if math.isfinite(r) else 1.)-cfg['d_stop_m']),
-                                 cfg['min_step_m'], cfg['far_step_m']))
-            if cfg['start_m']:
-                step = float(np.clip(leg, cfg['min_step_m'], cfg['far_step_m']))
-            act = {'kind': 'drive', 'reverse': False, 'steer': 0., 'dist': step, 'rho': r}
-            if cfg['start_m']:
-                say(f"  straight leg: {leg*100:.0f} cm left before listening for direction, keeping the start heading")
-            else:
-                say(f"  far (loudness {s['A']:.1f} < {cfg['trust_frac']*cfg['A_stop']:.1f}): bearing not reliable "
-                    f"here, keeping the start heading")
-        elif trusted:
-            probe = False
+        s, why_far, act = far_policy(s, cfg, state, travel, say, final=final, speedy=speedy)
+        probe = False
+        if why_far == 'agree':
             act = decide(s, cfg, state)
-        else:
+        elif act is None:
             s, probe = fuse(s, cfg, state, say)
             if probe:
-                act = {'kind': 'drive', 'reverse': False, 'steer': 0., 'dist': cfg['probe_step_m'],
-                       'rho': rho_hat(cfg, s['A'])}
-                say('  no clear peak from this spot: stepping ahead to look from another spot')
+                act = probe_move(s, cfg, say)
             else:
                 act = decide(s, cfg, state)
                 if (cfg['start_m'] or final) and act['kind'] == 'drive':
                     act['dist'] = min(act['dist'], cfg['close_max_step_m'])   # short steps on the acoustic leg
+                if s.get('unsure') and cfg['guess_step_m'] > 0 and act['kind'] == 'drive' and act['dist'] > cfg['guess_step_m']:
+                    act = shorten(act, cfg['guess_step_m'])
+                    say(f"  unsure bearing: shorter step")
         state['last_act'], state['last_beta'] = act, s['beta']
         if log:
             log({'cycle': cycles, **{k: v for k, v in s.items() if k != 'profile'}, **stats, 'raw_beta': raw_beta,
