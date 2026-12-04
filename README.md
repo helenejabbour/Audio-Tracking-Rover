@@ -28,8 +28,6 @@ flowchart LR
 
 The system runs in four stages: **acquire** the beacon, **estimate** its relative position, **steer and advance**, and **stop** at the stand-off. The horn alternates between two angles; each pair of captures gives one range and bearing measurement (about 2 Hz), while control runs at 20 Hz.
 
-![Estimator loop](Docs/images/ekf_loop_simple.png)
-
 - **Estimation:** delay-compensated extended Kalman filter.
 - **Following:** integral LQR (LQI), which rejects constant changes in target speed.
 - **Approach:** gain-scheduled LQR, whose gain follows the unstable pole as the range shrinks (at least 48° phase margin).
@@ -65,8 +63,6 @@ The system runs in four stages: **acquire** the beacon, **estimate** its relativ
 - Operator-excluded start errors are not counted (three drives in C1; two further starts without a stop in C2). Counting them as failures gives 5/10 and 4/7.
 - The controller stopped within 5 cm (SD) of where its own estimate placed the stand-off, while the estimate was off by 19 cm: **final accuracy is limited by acoustic sensing, not by control**.
 - Following a moving target was demonstrated in simulation only.
-
-![Final range of the output-feedback approach runs](Results/hardware/hw_final_range.png)
 
 ## Running the code
 
