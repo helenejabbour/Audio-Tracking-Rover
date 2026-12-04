@@ -80,6 +80,9 @@ DEFAULTS = {
     # random and loudness no longer falls with distance: no direction information. There the start alignment
     # is trusted (drive straight); bearings are used only once the beacon is loud enough.
     'far_straight': 1, 'trust_frac': .4, 'far_step_m': .35,
+    # run --start-m D: loudness rises only within ~0.5 m on rover1, so it cannot end the straight leg. With the
+    # start distance known, odometry drives straight until close_leg_m short of the beacon; acoustics finish it.
+    'start_m': 0., 'close_leg_m': .7, 'close_max_step_m': .15,
     'clip_arrive_min_frac': .5,                     # clipping means "arrived" only when already this loud (x A_stop):
                                                     # far-away clipping on rover1 is electrical spikes, not sound
     'sweep_while_moving': 0,                        # 1 = full sweeps while creeping (fails on rover1: motor noise /
@@ -978,16 +981,25 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
                 continue
         raw_beta = s['beta']
         state['last_A'] = s['A']
-        far = (cfg['far_straight'] and not speedy and math.isfinite(s['A'])
-               and s['A'] < cfg['trust_frac']*cfg['A_stop'])
+        leg = cfg['start_m']-cfg['close_leg_m']-travel        # odometry left on the straight leg (if start_m given)
+        if cfg['start_m']:
+            far = cfg['far_straight'] and not speedy and leg > .02 and s['A'] < cfg['arrive_frac']*cfg['A_stop']
+        else:
+            far = (cfg['far_straight'] and not speedy and math.isfinite(s['A'])
+                   and s['A'] < cfg['trust_frac']*cfg['A_stop'])
         if far:
             state['hist'], probe = [], False
             r = rho_hat(cfg, s['A'])
             step = float(np.clip(cfg['step_frac']*((r if math.isfinite(r) else 1.)-cfg['d_stop_m']),
                                  cfg['min_step_m'], cfg['far_step_m']))
+            if cfg['start_m']:
+                step = float(np.clip(leg, cfg['min_step_m'], cfg['far_step_m']))
             act = {'kind': 'drive', 'reverse': False, 'steer': 0., 'dist': step, 'rho': r}
-            say(f"  far (loudness {s['A']:.1f} < {cfg['trust_frac']*cfg['A_stop']:.1f}): bearing not reliable here, "
-                f"keeping the start heading")
+            if cfg['start_m']:
+                say(f"  straight leg: {leg*100:.0f} cm left before listening for direction, keeping the start heading")
+            else:
+                say(f"  far (loudness {s['A']:.1f} < {cfg['trust_frac']*cfg['A_stop']:.1f}): bearing not reliable "
+                    f"here, keeping the start heading")
         else:
             s, probe = fuse(s, cfg, state, say)
             if probe:
@@ -996,6 +1008,8 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
                 say('  no clear peak from this spot: stepping ahead to look from another spot')
             else:
                 act = decide(s, cfg, state)
+                if cfg['start_m'] and act['kind'] == 'drive':
+                    act['dist'] = min(act['dist'], cfg['close_max_step_m'])   # short steps on the acoustic leg
         state['last_act'], state['last_beta'] = act, s['beta']
         if log:
             log({'cycle': cycles, **{k: v for k, v in s.items() if k != 'profile'}, **stats, 'raw_beta': raw_beta,
@@ -1282,10 +1296,14 @@ def main(argv=None):
     r.add_argument('--speedy', action='store_true', help='drive while measuring once the beacon is roughly ahead')
     r.add_argument('--cruise', action='store_true', help='follow mode that sweeps while creeping and never stops to sweep')
     r.add_argument('--continuous', action='store_true', help='approach a fixed beacon without stopping to sweep')
+    r.add_argument('--start-m', type=float, default=0., help='horn-to-beacon start distance: drive straight until '
+                   'close_leg_m short of it, then home acoustically')
     st = sub.add_parser('set', help='show settings, or change them: set steer_trim_deg=6 arrive_frac=1.1')
     st.add_argument('pairs', nargs='*')
     args = p.parse_args(argv)
     cfg, base = load_cal(args.cal), load_base(args.config)
+    if getattr(args, 'start_m', 0.):
+        cfg['start_m'] = args.start_m
     cfg.setdefault('wheelbase_m', base.get('wheelbase', .138))
     {'horn': cmd_horn, 'wheels': cmd_wheels, 'drive-test': cmd_drive_test, 'scan': cmd_scan,
      'calib-zero': cmd_calib_zero, 'calib-stop': cmd_calib_stop, 'calib-far': cmd_calib_far,
