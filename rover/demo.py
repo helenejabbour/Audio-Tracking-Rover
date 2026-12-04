@@ -76,6 +76,8 @@ DEFAULTS = {
     'edge_min_ratio': 1.25,                         # no-maximum sweep is a real edge only if its loud end beats the other by this
     'edge_turn_deg': 30.,                           # turn for a (fused) past-edge reading
     'align_frac': .7,                               # drive steps turn the chassis by this fraction of the bearing
+    'sweep_while_moving': 0,                        # 1 = full sweeps while creeping (fails on rover1: motor noise /
+                                                    # supply dips left 0-6 usable captures per sweep, 4 Dec)
     'cruise_far_median_n': 5,                       # cruise, far: steer on the median of this many readings (room frame)
     'cruise_far_steer_max_deg': 20.,                # cruise, far: no full-lock arcs on single echo-prone readings
     'follow_resume_frac': 0.45,                     # follow mode: chase again when loudness < this x A_stop (~0.75 m)
@@ -461,9 +463,10 @@ def fuse(s, cfg, state, say=print):
     hist = state['hist'] = (state.get('hist', [])+[(psi+s['beta'], w, weak)])[-int(cfg['fuse_n']):]
     if len(hist) == 1:
         return s, weak
-    th = np.array([h[0] for h in hist])
-    ws = np.array([h[1] for h in hist])
-    if len(hist) == 2:
+    use = [h for h in hist if not h[2]] or hist     # unsure/edge readings only count when nothing better exists
+    th = np.array([h[0] for h in use])
+    ws = np.array([h[1] for h in use])
+    if len(use) <= 2:
         theta = float(np.sum(th*ws)/np.sum(ws))
     else:
         order = np.argsort(th)
@@ -767,13 +770,19 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
     fstate = {'psi': 0., 'hist': []}      # sweep fusion; cleared whenever the heading changes (tracking, turns)
     c2 = None
     while cycles < max_cycles:
+        if finish and travel > cfg['max_travel_m']:
+            car.stop()
+            set_moving(car, 0)
+            say(f"  travel budget used up ({travel:.1f} m): stopping")
+            return {'outcome': 'travel_limit', 'cycles': cycles, 'travel_m': travel}
         if mode == 'sweep':
             cycles += 1
-            creep = lost < 2 and not (math.isfinite(last_r) and last_r < cfg['cruise_creep_min_m'])
+            creep = (bool(cfg['sweep_while_moving']) and lost < 2
+                     and not (math.isfinite(last_r) and last_r < cfg['cruise_creep_min_m']))
             caps, stats = creep_scan(esp, car, cfg, reverse_sweep, creep, stop_level=near)
             reverse_sweep = not reverse_sweep
             s = analyze(caps, cfg, stats)
-            say(f"[sweep {cycles:2d}{', creeping' if creep else ', standing'}] {describe(s, cfg)}")
+            say(f"[sweep {cycles:2d}{', creeping' if creep else ''}] {describe(s, cfg)}")
             if log:
                 log({'cycle': cycles, 'kind': 'sweep', 'creep': creep,
                      **{k: v for k, v in s.items() if k != 'profile'}, **stats})
@@ -782,7 +791,7 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
                     say('  too loud to sweep (clipping): beacon is close, holding')
                     car.stop()
                     set_moving(car, 0)
-                    mode, b, last_r = 'hold', cfg['horn_zero_deg'], 0.
+                    mode, b, a, last_r = 'hold', cfg['horn_zero_deg'], float('inf'), 0.
                     continue
                 lost += 1
                 if lost >= 2 and car_moving(car):
@@ -798,7 +807,9 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
             # Sweeps are taken creeping straight (heading constant), each from a new spot: fuse them far away.
             s, probe = fuse(s, cfg, fstate, say)
             if probe:
-                say('  no clear peak: keep creeping and sweep again from the next spot')
+                say(f"  no clear peak: stepping {cfg['probe_step_m']*100:.0f} cm ahead to look from another spot")
+                car.move(cfg['probe_step_m'], 0.)
+                set_moving(car, 0)
                 continue
             beta_c = offaxis_correct(cfg, s['beta'])
             if abs(beta_c-s['beta']) >= 1:
@@ -812,7 +823,8 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
                 say('  close behind the beacon: holding, horn locked on it')
         elif mode == 'track':
             fstate['hist'] = []
-            out, d, b, a = track(esp, car, cfg, c2, b, say, log, stop_frac=near_frac, cruise=True)
+            leg_cfg = dict(cfg, max_travel_m=max(.2, cfg['max_travel_m']-travel)) if finish else cfg
+            out, d, b, a = track(esp, car, leg_cfg, c2, b, say, log, stop_frac=near_frac, cruise=True)
             travel += d
             last_r = rho_hat(cfg, a) if math.isfinite(a) else last_r
             if out == 'near':
@@ -827,6 +839,9 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
             car.stop()
             set_moving(car, 0)
             beta = b-cfg['horn_zero_deg']
+            if math.isfinite(a) and a < near:
+                mode = 'track'              # not loud enough yet (e.g. after a squaring-up turn): keep approaching
+                continue
             if abs(beta) > cfg['arrive_max_bearing_deg'] and turns < 3 and math.isfinite(a):
                 mode = 'turn'               # loud but well off to the side: square up first
                 continue
@@ -1167,6 +1182,12 @@ def cmd_run(args, cfg, base):
     t0 = time.monotonic()
     try:
         if not args.dry:
+            car.steer(0.)
+            time.sleep(cfg['servo_wait_s'])
+            esp.set(delta=1., center=float(cfg['horn_zero_deg']))
+            print(f"Wheels centred (servo {car.servo(0.)}, trim {cfg.get('steer_trim_deg', 0.):+.0f} deg) and horn at its zero. "
+                  f"Check both point straight ahead; if the wheels do not, Ctrl+C and fix with "
+                  f"'python3 -m rover.demo set steer_trim_deg=<deg>' (+ = left).")
             input('Rover on the start mark, speaker on, nobody within 1 m of either. Enter to start (Ctrl+C stops)...')
             t0 = time.monotonic()
         result = run_demo(esp, car, cfg, follow=args.follow or args.cruise, speedy=args.speedy, cruise=args.cruise,
