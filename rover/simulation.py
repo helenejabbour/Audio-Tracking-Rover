@@ -209,6 +209,11 @@ def run_simulation(cfg, scenario='nominal', seed=0, record=True):
         pose_step(follower, vf, yaw, dt)
         vt = spec.get('target_speed', cfg['nominal_speed']) + (spec.get('speed_step', 0.) if t >= 20 else 0.)
         wt = spec.get('target_yaw', 0.) if 15 < t < 40 else 0.
+        if 'profile' in spec:
+            # Piecewise-constant target motion [[t_start, speed, yaw_rate], ...]; the controller is not told.
+            seg = [p for p in spec['profile'] if p[0] <= t+1e-9]
+            if seg:
+                vt, wt = seg[-1][1], seg[-1][2]
         pose_step(target, vt, wt, dt)
     metrics = summarize(rows, cfg)
     metrics.update({'seed': seed, 'accepted': accepted, 'rejections': rejected})
@@ -230,11 +235,15 @@ def summarize(rows, cfg):
         float(t[outside[-1]+1]) if len(outside) else 0.
     overshoot = max(0., float(-np.min(e)*np.sign(e[0])/abs(e[0])*100)) if abs(e[0]) > 1e-8 else None
     ss = float(np.mean(e[tail])); brms = float(np.rad2deg(np.sqrt(np.mean(beta[tail]**2))))
+    # Integrated absolute range error after the initial acquisition (t >= 10 s): penalizes every lag,
+    # including transients after target speed changes that the last-10-s tail metrics do not see.
+    late = t >= 10
+    iae = float(np.sum(abs(e[late]))*(t[1]-t[0])) if late.any() and len(t) > 1 else 0.
     tracking_fraction = sum(r[13] == 'TRACK' for r in rows)/len(rows)
     safe = bool(np.min(rho) >= cfg['clearance'])
     return {'steady_range_error_m': ss, 'tail_range_rmse_m': float(np.sqrt(np.mean(e[tail]**2))),
             'tail_bearing_rms_deg': brms, 'settling_2pct_s': settling, 'overshoot_pct': overshoot,
             'minimum_range_m': float(np.min(rho)), 'safe_clearance': safe,
-            'tracking_fraction': tracking_fraction, 'max_command_speed': float(a[:, 7].max()),
+            'tracking_fraction': tracking_fraction, 'iae_range_m_s': iae, 'max_command_speed': float(a[:, 7].max()),
             'practical_tracking_pass': bool(abs(ss) <= .15 and brms <= 10 and safe and tracking_fraction >= .7),
             'original_O3_pass': bool(settling is not None and overshoot is not None and settling <= 6 and overshoot <= 15)}

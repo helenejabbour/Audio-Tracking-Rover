@@ -1149,4 +1149,75 @@ class Tier1bTests(unittest.TestCase):
                          MultipathModel(dict(bearing_only, room_range_scale_ref_m=1.), self.cfg, 5).gain(1, f, tg))
 
 
+
+class PursuitFeedforwardTests(unittest.TestCase):
+    """LOS / pursuit feedforward, integral hold and target profiles (2 Dec 2026)."""
+    def setUp(self):
+        self.cfg = dict(load_config(), controller='lqi', mission='follow', pursuit_feedforward=True)
+
+    def _tracking(self, cfg):
+        tr = Tracker(cfg)
+        d = cfg['desired_range']
+        for i in range(6):
+            t = i*cfg['measurement_period']
+            tr.ingest(perfect_pair(cfg, seq=i+1, t=t, rho=d, beta=0., gap=cfg['pair_gap']), t+.1)
+            tr.command(t+.1)
+        self.assertEqual(tr.mode, 'TRACK')
+        return tr, t+.1
+
+    def _set(self, tr, x):
+        tr.observer.nodes[-1].x = np.array(x, float); tr.integral = 0.; tr.ff_state = None
+
+    def test_speed_feedforward_matches_target_speed_on_the_setpoint(self):
+        tr, now = self._tracking(self.cfg)
+        d = self.cfg['desired_range']
+        for vt in (.10, .15):
+            self._set(tr, [d, 0., vt, 0.])
+            speed, steer = tr.command(now)
+            self.assertAlmostEqual(speed, vt, places=6)
+            self.assertAlmostEqual(steer, 0., places=6)
+
+    def test_los_rate_feedforward_steers_with_lateral_target_motion(self):
+        tr, now = self._tracking(self.cfg)
+        d = self.cfg['desired_range']
+        for vy, sign in ((.05, 1), (-.05, -1)):
+            self._set(tr, [d, 0., .12, vy])
+            _, steer = tr.command(now)
+            self.assertEqual(np.sign(steer), sign)
+
+    def test_feedforward_lowpass_starts_at_the_first_value_and_lags_changes(self):
+        cfg = dict(self.cfg, feedforward_tau_s=3.)
+        tr, now = self._tracking(cfg)
+        d = cfg['desired_range']
+        self._set(tr, [d, 0., .10, 0.]); self.assertAlmostEqual(tr.command(now)[0], .10, places=6)
+        tr.observer.nodes[-1].x = np.array([d, 0., .15, 0.]); tr.integral = 0.
+        self.assertLess(tr.command(now)[0], .11)
+
+    def test_default_is_the_original_law(self):
+        cfg = dict(self.cfg, pursuit_feedforward=False)
+        tr, now = self._tracking(cfg)
+        d = cfg['desired_range']
+        self._set(tr, [d, 0., .05, 0.])
+        self.assertAlmostEqual(tr.command(now)[0], cfg['nominal_speed'], places=6)
+
+    def test_integral_hold_survives_hold_but_not_stop(self):
+        for policy, expect in (('reset', 0.), ('hold', .2)):
+            tr = Tracker(dict(self.cfg, integral_on_stop=policy)); tr.integral = .2
+            tr._stop('HOLD', 'measurement_timeout'); self.assertEqual(tr.integral, expect)
+            tr._stop('STOP', 'near_target_latched'); self.assertEqual(tr.integral, 0.)
+
+    def test_profile_scenario_stops_the_target(self):
+        _, rows = run_simulation(self.cfg, {'profile': [[0, .1, 0], [10, 0., 0]]}, 1)
+        x = {round(r[0], 2): r[11] for r in rows}
+        self.assertAlmostEqual(x[20.0], x[12.0], places=9)
+        self.assertGreater(x[9.0]-x[1.0], .7)
+
+    def test_study_marks_scenarios_beyond_top_speed_infeasible(self):
+        from rover.study import scenarios, feasible
+        cfg = load_config(REPO/'Config/measured_config_motor.json')
+        self.assertTrue(feasible(scenarios(.10)['speed_step_up'], cfg))
+        self.assertFalse(feasible(scenarios(.18)['speed_step_up'], cfg))
+        self.assertFalse(feasible(scenarios(.18)['actuator_mismatch'], cfg))
+
+
 if __name__=='__main__':unittest.main()

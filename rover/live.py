@@ -143,12 +143,24 @@ def main():
     p.add_argument('--controller',choices=['lqi','place','bearing_only'],
                    help='override the config controller (approach with approach_design: lqi = scheduled LQR, '
                         'place = scheduled pole placement, bearing_only = constant-speed baseline)')
+    p.add_argument('--variant',help='named controller preset from rover.study.VARIANTS (lqi, lqi_tuned, lqi_pursuit_ff, '
+                   'bearing_only, place): the same settings the simulation study used')
+    p.add_argument('--set',nargs='*',default=[],metavar='KEY=JSON',help='extra config overrides, e.g. coast_s=2 (recorded in the run config)')
     p.add_argument('--fixed',action='store_true',
                    help='follower fixed, horn only (progress-report experiment 2): commands are zeroed, never drives')
     a=p.parse_args();cfg=load_config(a.config)
     if a.fixed and a.drive:p.error('--fixed never drives')
     if a.fixed:cfg['fixed_follower']=True
     if a.mission:cfg['mission']=a.mission
+    if a.variant:
+        from .study import VARIANTS
+        if a.variant not in VARIANTS:p.error(f'--variant must be one of {sorted(VARIANTS)}')
+        cfg.update(VARIANTS[a.variant]);cfg['variant']=a.variant
+    for kv in a.set:
+        k,v=kv.split('=',1)
+        if k not in cfg and k not in ('pursuit_feedforward','feedforward_tau_s','feedforward_gain','feedforward_terms',
+                                     'integral_on_stop','coast_s'):p.error(f'--set: unknown key {k}')
+        cfg[k]=json.loads(v)
     if a.controller:cfg['controller']=a.controller
     if a.desired_range is not None:
         lo=cfg['clearance']+cfg['stop_margin']+3*range_floor_rel(a.desired_range,cfg)*a.desired_range

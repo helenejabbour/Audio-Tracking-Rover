@@ -33,6 +33,7 @@ class Tracker:
         self.pause_start = None
         self.pause_pairs = 0
         self.pause_cycles = 0
+        self.ff_state = None   # low-passed (speed, yaw-rate) pursuit feedforward
 
     def _odometry(self):
         """Dead-reckoned (speed, yaw rate) for the observer. odometry_scale is the measured floor travel per
@@ -106,7 +107,12 @@ class Tracker:
             return self._stop('STOP', self.stop_reason)
         if not self.observer.initialized:
             return self._stop('ACQUIRE', 'waiting_for_measurements')
-        if now-self.last_accepted > cfg['timeout']:
+        # coast_s (follow mission only): after the last accepted pair, keep driving on the EKF prediction
+        # (constant-velocity target, dead-reckoned own motion) for up to coast_s beyond the timeout instead
+        # of stopping at once. Safety is unchanged: the governor below uses rho_hat - 3 sigma_rho and the
+        # uncertain_state HOLD uses sigma, and both grow during prediction, so coasting slows and stops by itself.
+        coast = cfg.get('coast_s', 0.) if cfg.get('mission', 'follow') == 'follow' and self.mode == 'TRACK' else 0.
+        if now-self.last_accepted > cfg['timeout']+coast:
             # Clear stale target belief; reacquisition requires fresh consecutive pairs. A stationary
             # beacon's position stays valid (own motion is dead-reckoned) unless the silence outlasts
             # stationary_hold_s, which suggests the kept belief points the horn the wrong way.
@@ -168,8 +174,41 @@ class Tracker:
         # The heading gain is used only in its local design region.
         eps = float(np.clip(eps, -np.deg2rad(45), np.deg2rad(45)))
         error = rho-cfg['desired_range']
-        u = -self.K @ np.array([error, beta, eps, self.integral])
-        desired_speed = cfg['baseline_speed'] if cfg['controller'] == 'bearing_only' else cfg['nominal_speed']+u[0]
+        pursuit = (cfg.get('pursuit_feedforward', False) and not approach
+                   and cfg['controller'] in ('lqi', 'place'))
+        if pursuit:
+            # LOS / pursuit feedforward from the EKF's target-velocity estimate (follower frame):
+            #   rho'    = v_par - v_f cos(beta)                     -> v_ff   = v_par / cos(beta)
+            #   lambda' = (v_perp + v_f sin(beta)) / rho, beta' = lambda' - omega -> omega_ff = lambda'
+            # so the feedback u only has to remove the errors (beta' = -k beta, rho' ~ -k e).
+            # The heading state eps is then redundant (it is the linearized lambda' term), so it is not fed back.
+            # It replaces the fixed nominal_speed + K eps of the plain law, which assumed v_t = v0.
+            u = -self.K @ np.array([error, beta, 0., self.integral])
+            c, s = np.cos(beta), np.sin(beta)
+            v_par, v_perp = x[2]*c+x[3]*s, -x[2]*s+x[3]*c
+            g = cfg.get('feedforward_gain', 1.)
+            v_ff = max(0., v_par)/max(c, .5)
+            # The horn sits horn_offset_m ahead of the rear axle, so yawing also moves the sensor sideways:
+            # beta' = (v_perp + v_f sin beta)/rho - omega (1 + l cos(beta)/rho) -> divide by (rho + l cos beta).
+            ell = cfg.get('horn_offset_m', 0.)
+            yaw_ff = (v_perp+self.speed_est*s)/max(rho+ell*c, .3)
+            # feedforward_tau_s low-passes both terms: the EKF velocity moves with every 0.5 s pair, and an
+            # unfiltered feedforward passes that noise straight to the motor command.
+            tau = cfg.get('feedforward_tau_s', 0.)
+            k = 1. if tau <= 0 or self.ff_state is None else 1-np.exp(-cfg['dt']/tau)
+            prev = self.ff_state if self.ff_state is not None else (v_ff, yaw_ff)
+            self.ff_state = (prev[0]+k*(v_ff-prev[0]), prev[1]+k*(yaw_ff-prev[1]))
+            v_ff, yaw_ff = self.ff_state
+            # feedforward_terms: 'both' (default), 'speed' or 'yaw' (LOS-rate steering only).
+            terms = cfg.get('feedforward_terms', 'both')
+            desired_speed = g*v_ff+u[0] if terms in ('both', 'speed') else cfg['nominal_speed']+u[0]
+            if terms in ('both', 'yaw'):
+                u[1] += g*yaw_ff
+            else:
+                u[1] -= self.K[1, 2]*eps   # keep the plain law's heading term when the yaw feedforward is off
+        else:
+            u = -self.K @ np.array([error, beta, eps, self.integral])
+            desired_speed = cfg['baseline_speed'] if cfg['controller'] == 'bearing_only' else cfg['nominal_speed']+u[0]
         if baseline:
             desired_speed = cfg['baseline_speed']
             u[1] = cfg['baseline_bearing_gain']*beta
@@ -203,7 +242,11 @@ class Tracker:
 
     def _stop(self, mode, reason):
         self.mode, self.reason = mode, reason
-        self.speed_command = self.steer_command = self.integral = 0.
+        self.speed_command = self.steer_command = 0.
+        # integral_on_stop = 'hold' keeps the learned speed offset through short HOLD/ACQUIRE stops
+        # (it is frozen while stopped, since no integration happens here); 'reset' is the original behaviour.
+        if self.cfg.get('integral_on_stop', 'reset') == 'reset' or mode == 'STOP':
+            self.integral = 0.
         return 0., 0.
 
     def _terminal(self, now, rho):
