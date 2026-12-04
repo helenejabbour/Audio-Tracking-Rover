@@ -11,6 +11,7 @@ and steering bias errors. A target (rover2) can drive a slow open-loop profile w
   python3 Tools/demo_sim.py --trials 200 --aim 25
   python3 Tools/demo_sim.py --trials 200 --aim 25 --speedy
   python3 Tools/demo_sim.py --trials 50 --follow --speedy --target stopgo
+  python3 Tools/demo_sim.py --trials 50 --follow --cruise --target straight
 """
 import argparse
 import math
@@ -302,7 +303,7 @@ def trial(seed, a, base_cfg):
             world.target.start_after = 1e9
 
         def say(t):
-            if a.after_arrival and 'ARRIVED' in t and world.target.start_after > 1e8:
+            if a.after_arrival and ('ARRIVED' in t or 'close behind' in t) and world.target.start_after > 1e8:
                 world.target.start_after = world.target.t+3.
                 t += '   [rover2 starts in 3 s]'
             lines.append(f'{world.time:6.1f}s {t}')
@@ -310,7 +311,7 @@ def trial(seed, a, base_cfg):
             if world.time > a.follow_s:
                 raise TimeoutError
         try:
-            demo.run_demo(esp, car, cfg, follow=True, speedy=a.speedy, say=say, max_cycles=400)
+            demo.run_demo(esp, car, cfg, follow=True, speedy=a.speedy, cruise=a.cruise, say=say, max_cycles=400)
         except TimeoutError:
             pass
         car.stop()
@@ -347,6 +348,7 @@ def parser():
     p.add_argument('--steer-scale', type=float, default=None, help='actual/commanded wheel angle (wide turns < 1)')
     p.add_argument('--set', action='append', default=[], help='demo setting key=value (float)')
     p.add_argument('--speedy', action='store_true')
+    p.add_argument('--cruise', action='store_true', help='with --follow: sweep while creeping, never stop to sweep')
     p.add_argument('--follow', action='store_true', help='moving target (rover2) instead of a fixed beacon')
     p.add_argument('--target', default='stopgo', choices=['straight', 'stopgo', 'arc', 'zigzag'])
     p.add_argument('--target-speed', type=float, default=.04, help='rover2 floor speed while moving (m/s)')

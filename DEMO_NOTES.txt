@@ -5,8 +5,8 @@ DEMO NOTES:
 3) scan to check no clipping, detection is working, etc: python3 -m rover.demo scan --n 4 
 4) python3 -m rover.demo run
 5) python3 -m rover.demo run --follow 
-<<<<<<< HEAD
 6) if stopping too close or too far: python3 -m rover.demo set arrive_frac=0.9	(Stops when loudness reaches this × the 0.30 m calibration level. Higher = stops closer. 1.2 ≈ 10 cm closer, 0.8 ≈ a few cm farther)
-=======
-6) if stopping too close or too far: python3 -m rover.demo set arrive_frac=0.9	(Stops when loudness reaches this × the 0.30 m calibration level. Higher = stops closer. 1.2 ≈ 10 cm closer, 0.8 ≈ a few cm farther)
->>>>>>> e5604f1 (Update demo notes)
+7) follow without stopping to sweep (sweeps while creeping, speeds up once locked, stops only ~0.5 m behind):
+   python3 -m rover.demo run --cruise --dry     (no motion: horn should lock on and follow the speaker by hand)
+   python3 -m rover.demo run --cruise
+   tuning: set cruise_creep_pwm=30 cruise_fast_pwm=50 follow_stop_frac=0.65 (higher = follows closer)

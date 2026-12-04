@@ -23,6 +23,7 @@ Calibration values are stored in Config/demo_cal.json.
   python3 -m rover.demo run --speedy              # drive while measuring once the beacon is ahead
   python3 -m rover.demo run --speedy --follow     # chase a moving beacon (rover2: Tools/target_drive.py)
   python3 -m rover.demo run --speedy --dry        # no motion: the horn locks on and follows the speaker by hand
+  python3 -m rover.demo run --cruise              # follow without ever stopping to sweep (sweeps while creeping)
 """
 import argparse
 import csv
@@ -80,6 +81,17 @@ DEFAULTS = {
     'speedy_slow_within_m': 0.7,
     'speedy_resume_pairs': 3,                       # follow: quiet pairs in a row before chasing again
     'speedy_max_s': 90.,                            # longest single tracking leg
+    # --cruise (follow): never stop to sweep. Full sweeps run while creeping straight; once the bearing is
+    # known the horn locks on and the rover speeds up. It stops only when close behind the beacon.
+    'cruise_creep_pwm': 30,                         # sweeping, close band, wide-bearing arcs
+    'cruise_fast_pwm': 50,                          # locked on, beacon roughly ahead and not close
+    'cruise_fast_max_bearing_deg': 15.,             # wider than this: creep speed while steering in
+    'cruise_kick_pwm': 60, 'cruise_kick_s': .15,    # start-from-rest kick (low PWM may not start the car)
+    'cruise_creep_min_m': .6,                       # last range below this: sweep standing still (no blind creep)
+    'cruise_arc_min_m': .45,                        # beacon wide and closer than this: stop (no orbiting)
+    'cruise_wide_max_s': 8.,                        # arcing longer than this without re-centring: sweep again
+    'cruise_steer_gain': .6,                        # wheel deg per deg of bearing (pursuit is too weak at 1-2 m)
+    'cruise_steer_ki': .04, 'cruise_steer_i_max': 6.,   # small learned pull (a large one weaves)
 }
 
 
@@ -198,6 +210,7 @@ class Car:
             self.front.turn(self.servo(steer_deg))
 
     def stop(self):
+        self._pwm = 0
         if self.back is not None:
             self.back.speed = 0
             self.back.stop()
@@ -232,6 +245,10 @@ class Car:
             return
         self.steer(steer_deg)
         self.back.forward()
+        kick = self.cfg.get('cruise_kick_pwm', 0)
+        if not getattr(self, '_pwm', 0) and kick > pwm:      # from rest: short kick so a low PWM starts
+            self.back.speed = int(kick)
+            time.sleep(self.cfg.get('cruise_kick_s', 0.))
         self.back.speed = int(pwm)
 
     def close(self):
@@ -245,7 +262,7 @@ def quality_ok(flags):
     return (int(flags) & 0b0111) == 1
 
 
-def scan(esp, cfg, reverse=False, timeout_per_pair=2.5):
+def scan(esp, cfg, reverse=False, timeout_per_pair=2.5, on_pair=None):
     """One sweep. Returns (captures [(phi, A)], stats). Two pairs per centre (the one after the command
     and the one already in flight), so every interior angle gets four captures."""
     delta = float(cfg['scan_delta_deg'])
@@ -279,6 +296,8 @@ def scan(esp, cfg, reverse=False, timeout_per_pair=2.5):
                 continue
             started = True
         stats['pairs'] += 1
+        if on_pair is not None:
+            on_pair(pair)
         stats['max_pp'] = max(stats['max_pp'], pair['pp_m'], pair['pp_p'])
         if pair['flags'] & 2:
             stats['clipped'] += 1
@@ -473,16 +492,20 @@ def dither_pairs(esp, cfg, c2, beta_scan, max_bad=3, stats=None):
         yield b_hat, a_hat, est[1], len(amps), pair
 
 
-def track(esp, car, cfg, c2, beta_scan, say=print, log=None, stop_frac=None):
-    """Drive continuously toward the beacon. Returns ('near'|'wide'|'lost'|'limit', travel_m)."""
+def track(esp, car, cfg, c2, beta_scan, say=print, log=None, stop_frac=None, cruise=False):
+    """Drive continuously toward the beacon. Returns ('near'|'wide'|'lost'|'limit', travel_m, beta_scan, A).
+
+    cruise: a wide bearing is driven out as a creep-speed full-lock arc with the horn still locked ('wide' only
+    when the beacon is too close to arc safely, or the arc lasts too long); speed is creep inside the slow band or
+    off-axis, fast when locked roughly ahead; after 'lost'/'limit' the car keeps creeping (the caller sweeps)."""
     c2 = clamp_c2(c2)
     if cfg['speedy_settle_ms'] != cfg['settle_ms']:
         esp.set_settle(cfg['speedy_settle_ms'])
-    travel, wide, t_last, dt_pair = 0., 0, None, None
+    travel, wide, t_last, dt_pair, t_wide = 0., 0, None, None, None
     b_scan, a_hat = beta_scan, float('nan')
     pstats = {}
     t0 = clock(esp)
-    outcome = 'lost'
+    outcome, keep_moving = 'lost', False
     say(f"  >> tracking while driving (horn dither +-{cfg['speedy_delta_deg']:.0f} deg)")
     try:
         for n, (b_scan, a_hat, a_last, k, pair) in enumerate(dither_pairs(esp, cfg, c2, beta_scan, stats=pstats)):
@@ -498,34 +521,60 @@ def track(esp, car, cfg, c2, beta_scan, say=print, log=None, stop_frac=None):
                 outcome = 'near'
                 break
             wide = wide+1 if abs(beta) > cfg['speedy_max_bearing_deg'] else 0
+            arc = False
             if wide >= 2:
-                outcome = 'wide'
-                break
+                if not cruise or (math.isfinite(r) and r < cfg['cruise_arc_min_m']):
+                    outcome = 'wide'
+                    break
+                t_wide = now if t_wide is None else t_wide
+                if now-t_wide > cfg['cruise_wide_max_s']:
+                    outcome = 'wide'
+                    break
+                arc = True
+            elif wide == 0:
+                t_wide = None
             if travel > cfg['max_travel_m'] or now-t0 > cfg['speedy_max_s']:
                 outcome = 'limit'
                 break
-            pwm = cfg['speedy_slow_pwm'] if (math.isfinite(r) and r < cfg['speedy_slow_within_m']) else cfg['drive_pwm']
-            # Integral term: a steady bearing while driving means the wheels pull; learn the offset (kept per run).
-            if car_moving(car) and dt_pair is not None:
-                car._steer_i = float(np.clip(getattr(car, '_steer_i', 0.)+cfg['speedy_steer_ki']*beta*dt_pair,
-                                             -cfg['speedy_steer_i_max'], cfg['speedy_steer_i_max']))
-            steer = float(np.clip(pursuit_steer(cfg, beta, r, cfg['speedy_steer_gain'])+getattr(car, '_steer_i', 0.),
-                                  -cfg['steer_max_deg'], cfg['steer_max_deg']))
+            slow = math.isfinite(r) and r < cfg['speedy_slow_within_m']
+            if cruise:
+                pwm = (cfg['cruise_creep_pwm'] if slow or arc or abs(beta) > cfg['cruise_fast_max_bearing_deg']
+                       else cfg['cruise_fast_pwm'])
+            else:
+                pwm = cfg['speedy_slow_pwm'] if slow else cfg['drive_pwm']
+            if arc:
+                steer = math.copysign(cfg['steer_max_deg'], beta)      # full lock toward the beacon, no wind-up
+            else:
+                ki, i_max = ((cfg['cruise_steer_ki'], cfg['cruise_steer_i_max']) if cruise
+                             else (cfg['speedy_steer_ki'], cfg['speedy_steer_i_max']))
+                # Integral term: a steady bearing while driving means the wheels pull; learn the offset (kept per run).
+                if car_moving(car) and dt_pair is not None:
+                    car._steer_i = float(np.clip(getattr(car, '_steer_i', 0.)+ki*beta*dt_pair, -i_max, i_max))
+                p_term = (cfg['cruise_steer_gain']*beta if cruise
+                          else pursuit_steer(cfg, beta, r, cfg['speedy_steer_gain']))
+                steer = float(np.clip(p_term+getattr(car, '_steer_i', 0.), -cfg['steer_max_deg'], cfg['steer_max_deg']))
             car.go(steer, pwm)
             set_moving(car, pwm)
             say(f"     bearing {beta:+5.1f} deg, ~{r:.2f} m, wheels {steer:+3.0f} deg "
-                f"(learned pull {getattr(car, '_steer_i', 0.):+.0f}), PWM {pwm}")
+                f"{'(arc toward the beacon)' if arc else '(learned pull %+.0f)' % getattr(car, '_steer_i', 0.)}, PWM {pwm}")
             if log:
                 log({'kind': 'track', 'beta': beta, 'A': a_hat, 'rho': r, 'steer': steer, 'pwm': pwm,
                      'flags': pair['flags'], 'travel_m': travel})
+        keep_moving = cruise and outcome in ('lost', 'limit')
     finally:
-        car.stop()
-        set_moving(car, 0)
+        if keep_moving:
+            car.go(0., cfg['cruise_creep_pwm'])
+            set_moving(car, cfg['cruise_creep_pwm'])
+        else:
+            car.stop()
+            set_moving(car, 0)
         if cfg['speedy_settle_ms'] != cfg['settle_ms']:
             esp.set_settle(cfg['settle_ms'])
     why = {'near': 'loud enough: confirming', 'wide': 'beacon off to the side',
            'lost': 'signal lost', 'limit': 'leg limit'}[outcome]
-    say(f"  << stopped ({why}), ~{travel*100:.0f} cm driven, "
+    if cruise and outcome == 'near':
+        why = 'close behind the beacon'
+    say(f"  << {'creeping on' if keep_moving else 'stopped'} ({why}), ~{travel*100:.0f} cm driven, "
         f"{pstats.get('clipped', 0)}/{pstats.get('pairs', 0)} pairs clipped")
     return outcome, travel, b_scan, a_hat
 
@@ -593,8 +642,121 @@ def describe(s, cfg):
 
 # ------------------------------------------------------------------ run loop
 
-def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, speedy=False):
+def creep_scan(esp, car, cfg, reverse, creep):
+    """Full sweep with the car creeping straight (creep=True) or standing. Any pair as loud as the follow stop
+    level stops the car at once (off-axis captures only under-read, so this never stops late for the beacon)."""
+    stop_level = cfg['follow_stop_frac']*cfg['A_stop']
+
+    def guard(pair):
+        if car_moving(car) and max(pair['Am'], pair['Ap']) >= stop_level:
+            car.stop()
+            set_moving(car, 0)
+
+    if creep:
+        car.go(0., cfg['cruise_creep_pwm'])
+        set_moving(car, cfg['cruise_creep_pwm'])
+    elif car_moving(car):
+        car.stop()
+        set_moving(car, 0)
+    return scan(esp, cfg, reverse=reverse, on_pair=guard)
+
+
+def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None):
+    """Follow mode that never stops to sweep.
+
+    sweep: full sweep while creeping straight (standing only if the last range was close or two sweeps failed)
+    track: horn locked on the beacon, fast when it is roughly ahead, creep inside the slow band, full-lock arc
+           when it is wide
+    hold : stopped close behind the beacon, horn locked on it, until it moves away (or off to the side)
+    turn : beacon wide and too close to arc: one reverse-turn, then hold again"""
+    mode, b, a = 'sweep', None, float('nan')
+    last_r, lost, cycles, travel, turns = float('nan'), 0, 0, 0., 0
+    reverse_sweep = False
+    max_cycles = max_cycles or 10**9
+    near = cfg['follow_stop_frac']*cfg['A_stop']
+    c2 = None
+    while cycles < max_cycles:
+        if mode == 'sweep':
+            cycles += 1
+            creep = lost < 2 and not (math.isfinite(last_r) and last_r < cfg['cruise_creep_min_m'])
+            caps, stats = creep_scan(esp, car, cfg, reverse_sweep, creep)
+            reverse_sweep = not reverse_sweep
+            s = analyze(caps, cfg, stats)
+            say(f"[sweep {cycles:2d}{', creeping' if creep else ', standing'}] {describe(s, cfg)}")
+            if log:
+                log({'cycle': cycles, 'kind': 'sweep', 'creep': creep,
+                     **{k: v for k, v in s.items() if k != 'profile'}, **stats})
+            if not s['ok']:
+                if stats['pairs'] and stats['clipped']/stats['pairs'] >= cfg['clip_arrive_frac']:
+                    say('  too loud to sweep (clipping): beacon is close, holding')
+                    car.stop()
+                    set_moving(car, 0)
+                    mode, b, last_r = 'hold', cfg['horn_zero_deg'], 0.
+                    continue
+                lost += 1
+                if lost >= 2 and car_moving(car):
+                    car.stop()
+                    set_moving(car, 0)
+                    say('  no beacon in two sweeps: standing still to listen')
+                if lost >= 6:
+                    return {'outcome': 'no_signal', 'cycles': cycles, 'travel_m': travel}
+                continue
+            lost = 0
+            if s.get('c2') is not None:
+                c2 = s['c2']
+            b, a = s['beta_scan'], s['A']
+            last_r = rho_hat(cfg, a)
+            mode = 'hold' if a >= near else 'track'
+            if mode == 'hold':
+                car.stop()
+                set_moving(car, 0)
+                say('  close behind the beacon: holding, horn locked on it')
+        elif mode == 'track':
+            out, d, b, a = track(esp, car, cfg, c2, b, say, log, stop_frac=cfg['follow_stop_frac'], cruise=True)
+            travel += d
+            last_r = rho_hat(cfg, a) if math.isfinite(a) else last_r
+            if out == 'near':
+                mode = 'hold'
+            elif out == 'limit' and math.isfinite(a):
+                mode = 'track'          # leg limit with the lock intact: next leg on the same bearing
+            elif out == 'wide' and math.isfinite(a) and math.isfinite(last_r) and last_r < cfg['cruise_arc_min_m']:
+                mode = 'turn'
+            else:
+                mode = 'sweep'          # lost / arc too long: re-acquire, still creeping
+        elif mode == 'hold':
+            res = hold(esp, cfg, c2, b, say)
+            if res is None:
+                mode = 'sweep'
+                continue
+            b, a, why = res
+            last_r = rho_hat(cfg, a)
+            if why == 'away':
+                say('  beacon moved away: following')
+                turns, mode = 0, 'track'
+            elif math.isfinite(last_r) and last_r < cfg['cruise_arc_min_m']:
+                mode = 'turn'
+            else:
+                turns, mode = 0, 'track'          # wide but far enough: track arcs toward it
+        elif mode == 'turn':
+            turns += 1
+            beta = b-cfg['horn_zero_deg']
+            act = decide({'beta': beta, 'A': a, 'clip_frac': 0., 'edge': False}, cfg, {'loud': 0})
+            if turns > 3 or act['kind'] != 'turn':
+                mode = 'hold' if act['kind'] in ('arrive', 'wait') else 'sweep'
+                continue
+            verb = 'reverse-turn' if act['reverse'] else 'turn'
+            say(f"  beacon close and to the side ({beta:+.0f} deg): {verb} {act['dist']*100:.0f} cm, "
+                f"wheels {act['steer']:+.0f} deg")
+            car.move(act['dist'], act['steer'], reverse=act['reverse'])
+            set_moving(car, 0)
+            b, mode = b-act['turn_deg'], 'hold'
+    return {'outcome': 'max_cycles', 'cycles': cycles, 'travel_m': travel}
+
+
+def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, speedy=False, cruise=False):
     """Main loop; returns a summary dict. esp/car may be the real classes or simulator stand-ins."""
+    if cruise:
+        return run_cruise(esp, car, cfg, log=log, say=say, max_cycles=max_cycles)
     state = {'loud': 0}
     reverse_sweep, lost, travel, cycles = False, 0, 0., 0
     arrived = False
@@ -872,9 +1034,9 @@ def cmd_run(args, cfg, base):
     print(f"demo: stop at loudness {cfg['A_stop']:.1f} (~{cfg['d_stop_m']:.2f} m), horn zero {cfg['horn_zero_deg']:+.1f} deg, "
           f"n {cfg['range_exponent']:.2f}, {fwd:.3f} m/s fwd at PWM {cfg['drive_pwm']}"
           f"{' [speed NOT calibrated]' if not cfg['speed_fwd_mps'] else ''}{', DRY RUN (no motion)' if args.dry else ''}"
-          f"{', SPEEDY' if args.speedy else ''}{', FOLLOW' if args.follow else ''}")
+          f"{', SPEEDY' if args.speedy else ''}{', FOLLOW' if args.follow else ''}{', CRUISE (follow, no stop-to-sweep)' if args.cruise else ''}")
     stamp = time.strftime('%Y%m%dT%H%M%S')
-    out = ROOT/'Runs'/time.strftime('%Y-%m-%d')/f'{stamp}_demo{"_dry" if args.dry else ""}'
+    out = ROOT/'Runs'/time.strftime('%Y-%m-%d')/f'{stamp}_demo{"_cruise" if args.cruise else ""}{"_dry" if args.dry else ""}'
     out.mkdir(parents=True, exist_ok=True)
     (out/'demo_config.json').write_text(json.dumps(cfg, indent=2), encoding='utf-8')
     rows = []
@@ -885,7 +1047,7 @@ def cmd_run(args, cfg, base):
         if not args.dry:
             input('Rover on the start mark, speaker on, nobody within 1 m of either. Enter to start (Ctrl+C stops)...')
             t0 = time.monotonic()
-        result = run_demo(esp, car, cfg, follow=args.follow, speedy=args.speedy,
+        result = run_demo(esp, car, cfg, follow=args.follow or args.cruise, speedy=args.speedy, cruise=args.cruise,
                           log=lambda r: rows.append({'t_s': time.monotonic()-t0, **r}))
     except KeyboardInterrupt:
         result = {'outcome': 'interrupted'}
@@ -942,6 +1104,7 @@ def main(argv=None):
             s.add_argument('--keep-zero', action='store_true', help='do not overwrite horn_zero_deg')
     r = sub.add_parser('run'); r.add_argument('--dry', action='store_true'); r.add_argument('--follow', action='store_true')
     r.add_argument('--speedy', action='store_true', help='drive while measuring once the beacon is roughly ahead')
+    r.add_argument('--cruise', action='store_true', help='follow mode that sweeps while creeping and never stops to sweep')
     st = sub.add_parser('set', help='show settings, or change them: set steer_trim_deg=6 arrive_frac=1.1')
     st.add_argument('pairs', nargs='*')
     args = p.parse_args(argv)

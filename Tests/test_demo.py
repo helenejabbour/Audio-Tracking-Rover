@@ -180,6 +180,26 @@ class DemoTests(unittest.TestCase):
         self.assertTrue(all(r['r_max'] < 1.2 for r in rows))
         self.assertTrue(all(r['target_moved'] > 1.0 for r in rows))
 
+    def test_cruise_follow_never_stops_to_sweep(self):
+        rows = self.sim(['--aim', '20', '--follow', '--cruise', '--target', 'straight', '--target-speed', '0.05',
+                         '--beta-max', '25', '--r-min', '1.2', '--r-max', '1.8', '--follow-s', '75'], 4)
+        self.assertEqual(sum(r['min_clear'] <= 0 for r in rows), 0)
+        self.assertTrue(all(r['final_r'] < 1.2 for r in rows))
+        for r in rows:
+            sweeps = [l for l in r['log'] if '[sweep' in l]
+            self.assertTrue(sweeps and all('creeping' in l for l in sweeps))   # every sweep while moving
+            self.assertFalse(any('drive:' in l or '[scan' in l for l in r['log']))   # no stop-listen steps
+
+    def test_cruise_creep_guard_stops_when_loud(self):
+        esp = fake_esp(lambda phi: 500.)                       # far louder than the follow stop level
+        cfg = dict(self.cfg, settle_ms=300)
+        car = demo.Car(cfg, demo.load_base(), dry=True)
+        stops = []
+        car.stop = lambda: stops.append(1)
+        caps, stats = demo.creep_scan(esp, car, cfg, reverse=False, creep=True)
+        self.assertTrue(stops)
+        self.assertEqual(demo.car_moving(car), 0)
+
     def test_speedy_with_real_classes(self):
         """Real Esp (byte-level firmware emulation) and real Car (dry) through scan -> track -> scan."""
         esp = fake_esp(lambda phi: 60.*math.exp(-.35*((phi-15.)/60.)**2))
