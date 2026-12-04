@@ -228,6 +228,13 @@ class DemoTests(unittest.TestCase):
         for r in rows:
             self.assertFalse(any('[scan' in l or 'drive:' in l for l in r['log']))     # no stop-listen steps
 
+    def test_continuous_start_m(self):
+        rows = self.sim(['--corridor', '4', '--horn-sigma', '50', '--horn-floor', '.2', '--r-min', '1.9', '--r-max', '2.1',
+                         '--beta-max', '8', '--aim', '10', '--trimmed', '--rev-lobes', '.5', '--set', 'start_m=2.0',
+                         '--continuous'], 8)
+        self.assertEqual(sum(map(self.ok, rows)), 8)
+        self.assertTrue(all('straight leg' in r['log'][0] for r in rows))
+
     def test_cruise_follow_never_stops_to_sweep(self):
         rows = self.sim(['--aim', '20', '--follow', '--cruise', '--target', 'straight', '--target-speed', '0.05',
                          '--beta-max', '25', '--r-min', '1.2', '--r-max', '1.8', '--follow-s', '75'], 4)

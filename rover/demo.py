@@ -51,7 +51,7 @@ DEFAULTS = {
     'drive_pwm': 50,                                # back-wheel PWM for every move
     'speed_fwd_mps': None, 'speed_rev_mps': None,   # measured floor speed at drive_pwm (drive-test)
     'steer_max_deg': 35.,                           # full lock used for turns (table goes to 45)
-    'steer_trim_deg': 0.,                           # added to every wheel command; + = left (drive-test --steer)
+    'steer_trim_deg': 2.6,                         # added to every wheel command; + = left (drive-test --steer)
     'reverse_turn_within_m': 1.0,                   # big corrections inside this range are reverse-turns
     'horn_offset_m': 0.13,                          # horn pivot ahead of the rear axle
     'step_frac': 0.6,                               # drive this fraction of (rho_hat - d_stop)
@@ -778,6 +778,15 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
     near_frac = cfg['arrive_frac'] if finish else cfg['follow_stop_frac']
     near = near_frac*cfg['A_stop']
     fstate = {'psi': 0., 'hist': []}      # sweep fusion; cleared whenever the heading changes (tracking, turns)
+    if finish and cfg['start_m'] and cfg['far_straight']:
+        # Same as run --start-m: far bearings carry no direction on rover1, so one continuous straight drive
+        # (trim applied) to close_leg_m short of the beacon, then acoustics.
+        leg = cfg['start_m']-cfg['close_leg_m']
+        if leg > .02:
+            say(f"  straight leg: {leg*100:.0f} cm in one go at the start heading, then listening for direction")
+            car.move(leg, 0.)
+            set_moving(car, 0)
+            travel += leg
     c2 = None
     while cycles < max_cycles:
         if finish and travel > cfg['max_travel_m']:
@@ -797,7 +806,8 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
                 log({'cycle': cycles, 'kind': 'sweep', 'creep': creep,
                      **{k: v for k, v in s.items() if k != 'profile'}, **stats})
             if not s['ok']:
-                if stats['pairs'] and stats['clipped']/stats['pairs'] >= cfg['clip_arrive_frac']:
+                if (stats['pairs'] and stats['clipped']/stats['pairs'] >= cfg['clip_arrive_frac']
+                        and math.isfinite(a) and a >= cfg['clip_arrive_min_frac']*cfg['A_stop']):
                     say('  too loud to sweep (clipping): beacon is close, holding')
                     car.stop()
                     set_moving(car, 0)

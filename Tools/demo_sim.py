@@ -283,7 +283,7 @@ def calibrate(world, cfg, d_stop, d_far, settle_ms):
 
 
 def make_cfg(a):
-    cfg = dict(demo.DEFAULTS, wheelbase_m=.138, settle_ms=300, speed_fwd_mps=None, speed_rev_mps=None)
+    cfg = dict(demo.DEFAULTS, wheelbase_m=.138, settle_ms=300, speed_fwd_mps=None, speed_rev_mps=None, steer_trim_deg=0.)
     for kv in a.set:
         k, v = kv.split('=')
         cfg[k] = float(v)
