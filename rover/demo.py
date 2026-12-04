@@ -739,7 +739,7 @@ def track(esp, car, cfg, c2, beta_scan, say=print, log=None, stop_frac=None, cru
     cruise: a wide bearing is driven out as a creep-speed full-lock arc with the horn still locked ('wide' only
     when the beacon is too close to arc safely, or the arc lasts too long); speed is creep inside the slow band or
     off-axis, fast when locked roughly ahead; after 'lost'/'limit' the car keeps creeping (the caller sweeps).
-    guard (run --continuous, a dict kept for the whole run): while far (loudness < trust_frac x A_stop) creep speed only; and if the loudness
+    guard (continuous and cruise, a dict kept for the whole run): while far (loudness < trust_frac x A_stop) creep speed only; and if the loudness
     (median of 5 pairs) falls below trend_ratio x its value at the start of the far stretch after trend_min_m, arc
     edge_turn_deg toward the side the bearings lean to, still driving, then carry on. Once per run, as in run
     (single dither pairs are noisier than sweeps: repeated arcs in a reflective room burn the travel budget)."""
@@ -968,10 +968,10 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
     near_frac = cfg['arrive_frac'] if finish else cfg['follow_stop_frac']
     near = near_frac*cfg['A_stop']
     fstate = {'psi': 0., 'hist': []}      # sweep fusion; cleared whenever the heading changes (tracking, turns)
-    # run --continuous keeps moving: a standing sweep only to (re)acquire, then it drives with the horn locked on
+    # run --continuous and --cruise keep moving: a standing sweep only to (re)acquire, then it drives with the horn locked on
     # the sweep's most confident reading (unsure or not). Optional moving forms of run's far rules: far_creep,
     # track_trend (both off by default, see DEFAULTS).
-    if finish and cfg['start_m'] and cfg['far_straight']:
+    if cfg['start_m'] and cfg['far_straight']:
         leg = cfg['start_m']-cfg['close_leg_m']
         if leg > .02:
             say(f"  straight leg: {leg*100:.0f} cm in one go at the start heading, then listening for direction")
@@ -1017,13 +1017,8 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
                 c2 = s['c2']
             # Sweeps are taken creeping straight (heading constant), each from a new spot: fuse them far away.
             s, probe = fuse(s, cfg, fstate, say)
-            if probe and finish:
-                say(f"  no clear peak: driving on the best guess ({s['beta']:+.0f} deg) at creep speed, listening")
-            elif probe:
-                say(f"  no clear peak: stepping {cfg['probe_step_m']*100:.0f} cm ahead to look from another spot")
-                car.move(cfg['probe_step_m'], 0.)
-                set_moving(car, 0)
-                continue
+            if probe:
+                say(f"  no clear peak: driving on the best guess ({s['beta']:+.0f} deg), listening while moving")
             beta_c = offaxis_correct(cfg, s['beta'])
             if abs(beta_c-s['beta']) >= 1:
                 say(f"  off-axis: steering on {beta_c:+.0f} deg (sweep over-reads past {cfg['cruise_offaxis_knee_deg']:.0f} deg)")
@@ -1038,7 +1033,7 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
             # heading changes by an unknown amount while tracking: start a new room frame afterwards
             fstate.update(hist=[], far_hist=[], psi=0.)
             leg_cfg = dict(cfg, max_travel_m=max(.2, cfg['max_travel_m']-travel)) if finish else cfg
-            out, d, b, a = track(esp, car, leg_cfg, c2, b, say, log, stop_frac=near_frac, cruise=True, guard=fstate if finish else None)
+            out, d, b, a = track(esp, car, leg_cfg, c2, b, say, log, stop_frac=near_frac, cruise=True, guard=fstate)
             travel += d
             last_r = rho_hat(cfg, a) if math.isfinite(a) else last_r
             if out == 'near':
