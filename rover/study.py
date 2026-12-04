@@ -31,7 +31,7 @@ DEFAULT_CONFIG = 'Config/measured_config_motor.json'
 
 # Controller variants: overrides applied on top of the measured config.
 VARIANTS = {
-    # as designed (deck / Phase E): fixed assumed target speed + integral, EKF process noise 0.012
+    # as designed (Phase E): fixed assumed target speed + integral, EKF process noise 0.012
     'bearing_only': {'controller': 'bearing_only'},
     'lqi': {'controller': 'lqi'},
     'place': {'controller': 'place'},

@@ -14,12 +14,11 @@ slprj/
 Data/stimuli/*.wav
 # T1 approach-sim traces exceed GitHub's 100 MB limit; regenerate with Tools/t1_approach_sim.py
 Runs/**/*_t1_approach_sim/traces.csv
-# internal notes stay local; the root README, the run logs and the generated run reports are kept
+# only the root README, run indexes and generated run reports are tracked
 *.md
 !/README.md
 !Runs/README.md
 !Runs/*/README.md
 !Runs/**/REPORT.md
-!repro/README.md
-# repro/run_all.py output (regenerated)
-repro/out/
+# per-run copies of the source, written by rover.config.create_run
+Runs/**/source_snapshot/

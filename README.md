@@ -1,49 +1,101 @@
-# Audio Tracking Rover
+# Closed-loop acoustic tracking of a moving rover
 
-Engineering reference implementation for EECE 660 / MECH 653.
+MECH 653 / EECE 660, System Analysis and Design. Helene Jabbour and Nour Raffoul.
 
-The original report, data, MATLAB model and proof-of-concept scripts are retained.
-The validated software path is `rover/`, with timestamped experiments in `Runs/`.
-Simulation parameters are **assumptions**, not measured hardware values. Physical
-tracking is not validated by a simulation pass.
+A follower rover localizes and pursues a target rover **using sound only**, with no access to the target's position or velocity.
+
+![Target rover with speaker (left) and follower rover with horn (right)](Docs/images/test_setup.jpg)
+
+## System overview
+
+**Research question:** to what extent can a low-cost acoustic sensing system enable a mobile robot to follow a moving target, and how accurately can the local LTI model predict system dynamics?
+
+Both vehicles are SunFounder PiCar-S rovers (two rear DC motors, front steering servo, Raspberry Pi).
+
+- **Target:** a Bluetooth speaker continuously emits 16 tones from 2.5 to 6.25 kHz.
+- **Follower:** a MAX4466 microphone sits in a 3D-printed directional horn, rotated by an SG90 servo.
+- **ESP32:** samples the microphone, drives the horn, computes tone amplitudes and sends them to the Pi over USB.
+- **Raspberry Pi:** estimates range and bearing, then commands speed, steering and horn angle.
+
+```mermaid
+flowchart LR
+    S["Target rover<br>speaker, 16 tones"] -. sound .-> M["Horn + microphone<br>on servo"]
+    M -- analog --> E["ESP32<br>tone amplitudes, servo PWM"]
+    E -- PWM --> M
+    E <-- USB serial --> P["Raspberry Pi<br>estimation and control"]
+    P -- commands --> D["Motors and steering"]
+```
+
+The system runs in four stages: **acquire** the beacon, **estimate** its relative position, **steer and advance**, and **stop** at the stand-off. The horn alternates between two angles; each pair of captures gives one range and bearing measurement (about 2 Hz), while control runs at 20 Hz.
+
+![Estimator loop](Docs/images/ekf_loop_simple.png)
+
+- **Estimation:** delay-compensated extended Kalman filter.
+- **Following:** integral LQR (LQI), which rejects constant changes in target speed.
+- **Approach:** gain-scheduled LQR, whose gain follows the unstable pole as the range shrinks (at least 48° phase margin).
+
+## Where to find things
+
+| Looking for | Location |
+|---|---|
+| **MATLAB design script** | [`Matlab/acoustic_pursuit_design.m`](Matlab/acoustic_pursuit_design.m) |
+| **Simulink model** | [`Matlab/acoustic_pursuit_loop.slx`](Matlab/acoustic_pursuit_loop.slx), printout in [`Matlab/simulink.pdf`](Matlab/simulink.pdf) |
+| Approach controller comparison (MATLAB) | [`Matlab/t1_approach_comparison.m`](Matlab/t1_approach_comparison.m) |
+| **Results figures** | [`Results/`](Results): [control design](Results/control_design), [simulation](Results/simulation), [hardware](Results/hardware) |
+| **Experiment runs and logs** | [`Runs/`](Runs/README.md), one folder per day with an index |
+| Python runtime and simulation | [`rover/`](rover) |
+| ESP32 firmware | [`firmware/esp32_acoustic_v2/`](firmware/esp32_acoustic_v2) (earlier sketches in `firmware/archive/`) |
+| Horn design | [`Hardware/horn_design/`](Hardware/horn_design) |
+| Parameters and calibrations | [`Config/`](Config) |
+| Sensor characterization data | [`Data/`](Data/raw/README.md) |
+| Utility scripts, unit tests | [`Tools/`](Tools), [`Tests/`](Tests) |
+| Proof-of-concept scripts | [`POC/`](POC) |
+| Progress report | [`Docs/Progress_Report/`](Docs/Progress_Report) |
+
+## Main hardware results
+
+| Config. | Law / program | Start | Target | Success |
+|---|---|---|---|---|
+| C1 | Scheduled LQR | 1.75 m | 1.0 ± 0.2 m | 5 / 7 |
+| C2 | Scheduled LQR, confirmed stop | 1.75 m | 1.0 ± 0.1 m | 4 / 5 |
+| A1 | Sweep program, start distance given | 2.0–3.2 m | arrival | 4 / 5 |
+| A2 | Sweep program, acoustics only | – | arrival | 4 / 25 |
+| F | Sweep program, follow | – | hold behind | 0 / 5 |
+
+- Operator-excluded start errors are not counted (three drives in C1; two further starts without a stop in C2). Counting them as failures gives 5/10 and 4/7.
+- The controller stopped within 5 cm (SD) of where its own estimate placed the stand-off, while the estimate was off by 19 cm: **final accuracy is limited by acoustic sensing, not by control**.
+- Following a moving target was demonstrated in simulation only.
+
+![Final range of the output-feedback approach runs](Results/hardware/hw_final_range.png)
+
+## Running the code
+
+Python 3.9+ with the packages in `requirements.txt`. Run from the repository root; no hardware is needed for these.
 
 ```powershell
-python -m unittest discover -s Tests        # 98 unit tests, no hardware needed
+pip install -r requirements.txt
+python -m unittest discover -s Tests
 python -m rover.validate --seeds 12
 python -m rover.sensitivity --seeds 6 --seed-start 4000
 python -m rover.live --config Config/simulation.json --replay Data/raw/2026-10-22_E0_baseline/E0_static_20261022_134646.csv
-python Tools/t1_approach_sim.py            # Tier 1 approach traces (open loop / pole placement / scheduled LQR)
+python Tools/t1_approach_sim.py
 ```
+
+MATLAB (Control System Toolbox and Simulink):
 
 ```matlab
-addpath('Matlab'); R = acoustic_pursuit_design();   % Phase E design + Simulink check -> Runs/<date>/<stamp>_matlab_phase_e
-S = t1_approach_comparison();                      % figures + metrics into the latest *_t1_approach_sim run
+addpath('Matlab'); R = acoustic_pursuit_design();   % design + Simulink check
+S = t1_approach_comparison();                       % run after Tools/t1_approach_sim.py
 ```
 
-Python 3.9+ (the code parses as 3.9; the Pi uses Raspberry Pi OS Bookworm, Python 3.11) with NumPy, SciPy,
-Matplotlib and pyserial is required; see `requirements.txt`. The live controller defaults to recording commands without
-driving. Hardware motion requires an explicit calibrated configuration and `--drive`.
+On the follower's Raspberry Pi (sweep program):
 
-| Folder | Purpose |
-|---|---|
-| `rover/` | Shared sensing, observer, controller, simulation, calibration (`calibrate`, in-room `bearing_cal`), vehicle identification (`identify`), trial evaluation (`evaluate_trial`), Phase E design (`phase_e`, `phase_e_course`) and Pi runtime |
-| `Config/` | Explicit parameter provenance, measured sensor values and hardware calibration template |
-| `firmware/esp32_acoustic_v2/` | Current versioned USB protocol (CRC, capture times, bounded servo commands) |
-| `firmware/archive/` | Older sketches: wired and wireless v1, and the POC sketches (`poc/`, `poc_0_test_mic/`) |
-| `Matlab/` | Phase E design `acoustic_pursuit_design.m` and Simulink loop `acoustic_pursuit_loop.slx` (both read `Config/phase_e.json`; `simulink.pdf` is a printout of the model and its MATLAB Function blocks), Tier 1 approach comparison `t1_approach_comparison.m`, gain cross-check `rover_reference_design.m`, measured horn parameters |
-| `Hardware/` | Mechanical design files (horn and tube) |
-| `Data/raw/` | Raw hardware logs, one folder per experiment (E0–E4, `small_Exp3`, `S_right45`). `2026-10-22_E0_baseline/` is the legacy static log used for replay |
-| `Data/poc/`, `Data/stimuli/`, `Data/corrections.csv` | POC sweep results, beacon specs (regenerate the `.wav` files with `Tools/make_tone.py`), ground-truth corrections for raw logs (raw logs are never edited) |
-| `Tools/` | Logging, plotting and beacon utilities (`esp_logger.py`, `plot_directivity.py`, `make_tone.py`, `beacon_spec.py`), Phase B session and analysis (`phase_b_session.py`, `phase_b_multitone.py`), capture check (`capture_summary.py`), measured-config builder (`make_measured_config.py`), bearing-model re-zero (`rezero_bin_model.py`), Pi readiness check (`pi_check.py`), bearing recalibration sets and range-law fit (`bcal_sets.py`, `fit_range_law.py`), Tier 1b trial config (`make_tier1b_config.py`), Tier 1 approach simulation (`t1_approach_sim.py`) |
-| `Tests/` | Unit tests (`test_rover.py`) for the model, sensing protocol, observer, controller, calibration and tools |
-| `POC/` | Original proof-of-concept analysis scripts |
-| `Runs/YYYY-MM-DD/<UTC timestamp>_<task>/` | Hardware captures and closed-loop trials (20–29 Nov, incl. the Tier 1 and Tier 1b sessions and the 29 Nov bearing recalibration), validation, sensitivity, calibration, identification, Phase E, MATLAB design (30 Nov) and Tier 1 approach simulation (1 Dec) runs with config snapshots, metrics and source hashes; analysis runs also hold a generated `REPORT.md`. Index and per-day run logs (setup, results, exclusions): [`Runs/README.md`](Runs/README.md). The `traces.csv` of `*_t1_approach_sim` runs (>100 MB) is not committed: regenerate it with `Tools/t1_approach_sim.py` |
-| `Docs/Progress_Report/` | Progress report source and figures |
-| `Results/control_design/` | Controller design figures with the measured parameters (LQR/LQI/LQE/LQG, linear vs nonlinear, Simulink check), copied from the MATLAB run `Runs/2026-11-30/20261130T062859_matlab_phase_e`; structure, bandwidth, governor and demo-tier figures are in the `*_phase_e` runs (`python -m rover.phase_e`) |
+```bash
+python3 -m rover.demo horn            # check the horn points straight
+python3 -m rover.demo scan --n 4      # check detection and clipping
+python3 -m rover.demo run             # approach; add --continuous or --cruise
+```
 
-Paths are case-sensitive (Pi).
+`rover.live` records commands without driving unless given a calibrated configuration and `--drive`.
 
-The syllabus permits assistive AI use but reserves submitted work for students'
-own understanding and effort. This package is a development and learning reference;
-the team must understand the design, conduct the hardware experiments and write its
-own submitted interpretation.
+Large files are not committed: beacon `.wav` files (`Tools/make_tone.py`) and approach-simulation `traces.csv` (`Tools/t1_approach_sim.py`).
