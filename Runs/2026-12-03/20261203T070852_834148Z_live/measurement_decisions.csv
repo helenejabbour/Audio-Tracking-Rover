@@ -1,0 +1,3 @@
+seq,received_monotonic,capture_monotonic,age_s,accepted,reason
+415,205.14574023,204.89831823,0.24742200000000025,False,firmware_quality
+416,205.645746018,205.38131673,0.2644292880000023,False,firmware_quality

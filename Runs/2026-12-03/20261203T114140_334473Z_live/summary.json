@@ -1,0 +1,8 @@
+{
+  "packets": 118,
+  "bad_crc_or_format": 2,
+  "accepted": 97,
+  "rejected": 21,
+  "hardware_driven": true,
+  "fixed_follower": false
+}

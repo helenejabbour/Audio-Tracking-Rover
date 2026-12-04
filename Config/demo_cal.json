@@ -1,0 +1,24 @@
+{
+  "speed_fwd_mps": 0.106,
+  "updated_local": "2026-12-04 16:59:42",
+  "speed_rev_mps": 0.1,
+  "A_stop": 67.91,
+  "d_stop_m": 0.3,
+  "horn_zero_deg": 0.2,
+  "A_far": 24.04,
+  "d_far_m": 1.0,
+  "range_exponent": 0.863,
+  "settle_ms": 300,
+  "steer_trim_deg": 10.0,
+  "straight_tests": [
+    {
+      "trim": 5.3,
+      "preload": 10.0,
+      "x": 0.53,
+      "y": 0.14,
+      "kappa": 0.9968,
+      "pwm": 50,
+      "when": "2026-12-04 16:47"
+    }
+  ]
+}

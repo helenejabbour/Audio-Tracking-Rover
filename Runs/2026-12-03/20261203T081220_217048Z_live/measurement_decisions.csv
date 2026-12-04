@@ -1,0 +1,4 @@
+seq,received_monotonic,capture_monotonic,age_s,accepted,reason
+7,1505.248334891,1505.0008538910001,0.2474809999998797,False,outside_range_calibration
+8,1505.698286255,1505.4508782550001,0.24740799999995033,False,outside_range_calibration
+9,1506.198288558,1505.933878255,0.2644103029999769,False,outside_range_calibration

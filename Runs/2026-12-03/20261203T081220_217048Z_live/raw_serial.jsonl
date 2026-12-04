@@ -1,0 +1,40 @@
+{"received_monotonic": 1504.847305736, "line": "\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u000079", "handshake": true}
+{"received_monotonic": 1504.84749016, "line": "R2,6,3674930,4082928,4100941,-50.0,50.0,15.4167,15.5236,0.5888,0.9802,303,1439,1*1A32", "handshake": true}
+{"received_monotonic": 1504.898280662, "line": "C2,profile=wide16,fs=16000,N=512,tones=16,tone_k=80:200,noise_bins=16,noise_k=84:204,window=hann,combine=power_nsub,snr_min=2.0,settle_ms=40,center=110,sign=1,limits=30:180,phi=-80.0:70.0,phi_c=0.0,dlt=50.0,alternate=1,link=usb,bt_drop=0,rail_max=10"}
+{"received_monotonic": 1505.248334891, "line": "B2,7,16,34.99,16.51,25.29,33.70,5.31,13.49,6.60,4.83,4.85,0.93,5.40,4.48,4.29,11.95,5.83,4.16,41.54,20.66,22.85,25.18,4.73,9.28,5.54,1.82,5.35,5.93,4.11,3.71,8.42,5.01,4.60,1.99,1.436,1.071*6869"}
+{"received_monotonic": 1505.248334891, "line": "R2,7,4565930,4157930,4584011,-50.0,50.0,15.4167,15.1007,1.4355,1.0709,365,322,9*89EF"}
+{"received_monotonic": 1505.698286255, "line": "B2,8,16,34.34,20.92,27.62,33.44,5.82,13.52,5.93,5.31,5.73,1.57,6.56,3.25,2.83,11.44,6.17,5.22,50.49,21.79,13.63,30.67,7.57,8.69,3.47,0.91,7.50,5.37,4.86,4.80,9.52,4.50,3.78,3.30,1.279,3.194*0B9D"}
+{"received_monotonic": 1505.698286255, "line": "R2,8,4640930,5048928,5066937,-50.0,50.0,15.9017,16.5856,1.2794,3.1941,442,1486,1*B961"}
+{"received_monotonic": 1506.198288558, "line": "B2,9,16,35.41,20.73,25.32,33.95,5.21,10.98,5.97,5.98,3.20,1.90,3.59,3.64,2.77,11.06,4.92,4.75,40.00,19.60,19.28,25.60,3.87,9.20,6.02,1.11,5.26,6.58,3.52,4.34,7.94,4.73,4.36,2.25,0.948,1.181*E892"}
+{"received_monotonic": 1506.198288558, "line": "R2,9,5531928,5123930,5549930,-50.0,50.0,15.6101,14.4429,0.9481,1.1811,322,297,9*1E2C"}
+{"received_monotonic": 1506.698287848, "line": "B2,1,16,34.37,15.49Ir\ufffd\ufffdb\ufffd\ufffd\ufffd)\ufffdb\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffdr\ufffd\ufffdb\ufffdr\ufffdbtr\ufffd\ufffdb\ufffdr\ufffd\ufffd\ufffdirNL\u0013ir\ufffd\ufffdb\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffdr\ufffd\ufffdb\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffdb\ufffdr\ufffd\ufffd\ufffdb\ufffd\ufffdr\ufffd\ufffd\ufffdR\u0012948"}
+{"received_monotonic": 1506.698287848, "line": "R2,10,5606930,6014928,6033043,-50.0,50.0,15.1491,0.0000,1.787275I\ufffd\ufffd\ufffdbLS\ufffdb\ufffd\ufffd\ufffd\ufffdb\ufffdR\ufffd\ufffd\u001a3"}
+{"received_monotonic": 1506.748282846, "line": ")\u0012=\u0011: Brownout detector was triggered"}
+{"received_monotonic": 1506.748282846, "line": ""}
+{"received_monotonic": 1506.748282846, "line": ""}
+{"received_monotonic": 1506.748282846, "line": "ets Jul 29 2019 12:21:46"}
+{"received_monotonic": 1506.748282846, "line": ""}
+{"received_monotonic": 1506.748282846, "line": "rst:0x3 (SW_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)"}
+{"received_monotonic": 1506.748282846, "line": "configsip: 0, SPIWP:0xee"}
+{"received_monotonic": 1506.748282846, "line": "clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00"}
+{"received_monotonic": 1506.748282846, "line": "mode:DIO, clock div:1"}
+{"received_monotonic": 1506.748282846, "line": "load:0x3fff0040,len:4868"}
+{"received_monotonic": 1506.748282846, "line": "load:0x40078000,len:16516"}
+{"received_monotonic": 1506.748282846, "line": "load:0x40080400,len:3580"}
+{"received_monotonic": 1506.748282846, "line": "entry 0x400805b4"}
+{"received_monotonic": 1507.098287413, "line": "\ufffd)\u0012=\u0011: Brownout detector was triggered"}
+{"received_monotonic": 1507.098287413, "line": ""}
+{"received_monotonic": 1507.098287413, "line": ""}
+{"received_monotonic": 1507.098287413, "line": "ets Jul 29 2019 12:21:46"}
+{"received_monotonic": 1507.098287413, "line": ""}
+{"received_monotonic": 1507.098287413, "line": "rst:0x3 (SW_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)"}
+{"received_monotonic": 1507.098287413, "line": "configsip: 0, SPIWP:0xee"}
+{"received_monotonic": 1507.098287413, "line": "clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00"}
+{"received_monotonic": 1507.098287413, "line": "mode:DIO, clock div:1"}
+{"received_monotonic": 1507.098287413, "line": "load:0x3fff0040,len:4868"}
+{"received_monotonic": 1507.098287413, "line": "load:0x40078000,len:16516"}
+{"received_monotonic": 1507.098287413, "line": "load:0x40080400,len:3580"}
+{"received_monotonic": 1507.098287413, "line": "entry 0x400805b4"}
+{"received_monotonic": 1507.798286922, "line": "\ufffdC2,profile=wide16,fs=16000,N=512,tones=16,tone_k=80:200,noise_bins=16,noise_k=84:204,window=hann,combine=power_nsub,snr_min=2.0,settle_ms=40,center=110,sign=1,limits=30:180,phi=-80.0:70.0,phi_c=0.0,dlt=50.0,alternate=1,link=usb,bt_drop=0,rail_max=10"}
+{"received_monotonic": 1508.448285924, "line": "B2,0,16,33.23,21.99,20.18,35.14,3.44,10.11,8.95,6.64,5.26,2.07,1.12,2.57,2.73,13.65,4.96,6.69,38.68,21.42,8.08,31.50,4.79,9.09,6.57,4.40,7.09,4.88,8.49,1.42,5.25,3.52,1.37,4.52,2.123,3.296*6335"}
+{"received_monotonic": 1508.448285924, "line": "R2,0,776930,1184927,1203000,-50.0,50.0,15.2033,14.1802,2.1228,3.2961,773,511,1*0663"}
