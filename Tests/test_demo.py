@@ -225,8 +225,9 @@ class DemoTests(unittest.TestCase):
                          '--r-max', '3.3', '--beta-max', '10', '--aim', '10', '--rev-lobes', '.5', '--continuous'], 8)
         self.assertGreaterEqual(sum(map(self.ok, rows)), 7)
         self.assertGreaterEqual(sum(r['time'] < 120 for r in rows), 6)
-        for r in rows:
-            self.assertFalse(any('[scan' in l or 'drive:' in l for l in r['log']))     # no stop-listen steps
+        for r in rows:      # stop-listen steps only for the finish, after the hand-over
+            k = next((i for i, l in enumerate(r['log']) if 'finishing like run' in l), len(r['log']))
+            self.assertFalse(any('[scan' in l or 'drive:' in l for l in r['log'][:k]))
 
     def test_continuous_start_m(self):
         rows = self.sim(['--corridor', '4', '--horn-sigma', '50', '--horn-floor', '.2', '--r-min', '1.9', '--r-max', '2.1',

@@ -856,19 +856,16 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
             else:
                 mode = 'sweep'          # lost / arc too long: re-acquire, still creeping
         elif mode == 'hold' and finish:
+            # Close: finish exactly like run (standing sweeps, short steps, ARRIVED only from a full sweep at the
+            # stop level). A single dither pair while driving can spike to the stop level ~0.3 m early.
             car.stop()
             set_moving(car, 0)
-            beta = b-cfg['horn_zero_deg']
-            if math.isfinite(a) and a < near:
-                mode = 'track'              # not loud enough yet (e.g. after a squaring-up turn): keep approaching
-                continue
-            if abs(beta) > cfg['arrive_max_bearing_deg'] and turns < 3 and math.isfinite(a):
-                mode = 'turn'               # loud but well off to the side: square up first
-                continue
-            esp.set(delta=1., center=float(np.clip(b, -60, 60)))
-            say(f"  ARRIVED: loudness {a:.1f} >= {near:.1f} (stop level), bearing {beta:+.0f} deg. "
-                f"Horn now points at the beacon.")
-            return {'outcome': 'arrived', 'cycles': cycles, 'travel_m': travel}
+            say('  close: finishing like run (stand, sweep, short steps) so the stop distance is the same')
+            res = run_demo(esp, car, dict(cfg, max_travel_m=max(.3, cfg['max_travel_m']-travel)), log=log,
+                           say=say, max_cycles=max(5, cfg['max_cycles']-cycles), final=True)
+            res['cycles'] = cycles+res.get('cycles', 0)
+            res['travel_m'] = travel+res.get('travel_m', 0.)
+            return res
         elif mode == 'hold':
             res = hold(esp, cfg, c2, b, say)
             if res is None:
@@ -900,8 +897,9 @@ def run_cruise(esp, car, cfg, log=None, say=print, max_cycles=None, finish=False
 
 
 def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, speedy=False, cruise=False,
-             continuous=False):
-    """Main loop; returns a summary dict. esp/car may be the real classes or simulator stand-ins."""
+             continuous=False, final=False):
+    """Main loop; returns a summary dict. esp/car may be the real classes or simulator stand-ins.
+    final: already close (continuous handed over): no straight leg, short steps only."""
     if cruise or continuous:
         return run_cruise(esp, car, cfg, log=log, say=say, max_cycles=max_cycles, finish=continuous and not cruise)
     state = {'loud': 0}
@@ -992,7 +990,9 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
         raw_beta = s['beta']
         state['last_A'] = s['A']
         leg = cfg['start_m']-cfg['close_leg_m']-travel        # odometry left on the straight leg (if start_m given)
-        if cfg['start_m']:
+        if final:
+            far = False
+        elif cfg['start_m']:
             far = cfg['far_straight'] and not speedy and leg > .02 and s['A'] < cfg['arrive_frac']*cfg['A_stop']
         else:
             far = (cfg['far_straight'] and not speedy and math.isfinite(s['A'])
@@ -1018,7 +1018,7 @@ def run_demo(esp, car, cfg, follow=False, log=None, say=print, max_cycles=None, 
                 say('  no clear peak from this spot: stepping ahead to look from another spot')
             else:
                 act = decide(s, cfg, state)
-                if cfg['start_m'] and act['kind'] == 'drive':
+                if (cfg['start_m'] or final) and act['kind'] == 'drive':
                     act['dist'] = min(act['dist'], cfg['close_max_step_m'])   # short steps on the acoustic leg
         state['last_act'], state['last_beta'] = act, s['beta']
         if log:
