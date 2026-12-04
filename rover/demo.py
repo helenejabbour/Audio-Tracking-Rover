@@ -122,8 +122,8 @@ DEFAULTS = {
     'speedy_max_s': 90.,                            # longest single tracking leg
     # --cruise (follow): never stop to sweep. Full sweeps run while creeping straight; once the bearing is
     # known the horn locks on and the rover speeds up. It stops only when close behind the beacon.
-    'cruise_creep_pwm': 30,                         # sweeping, close band, wide-bearing arcs
-    'cruise_fast_pwm': 50,                          # locked on, beacon roughly ahead and not close
+    'cruise_creep_pwm': 35,                         # sweeping, close band, wide-bearing arcs (was 30)
+    'cruise_fast_pwm': 70,                          # locked on, beacon roughly ahead and not close (was 50)
     'cruise_fast_max_bearing_deg': 15.,             # wider than this: creep speed while steering in
     'cruise_kick_pwm': 60, 'cruise_kick_s': .15,    # start-from-rest kick (low PWM may not start the car)
     'cruise_creep_min_m': .6,                       # last range below this: sweep standing still (no blind creep)
@@ -1455,7 +1455,8 @@ def cmd_run(args, cfg, base):
     print(f"demo: stop at loudness {cfg['A_stop']:.1f} (~{cfg['d_stop_m']:.2f} m), horn zero {cfg['horn_zero_deg']:+.1f} deg, "
           f"n {cfg['range_exponent']:.2f}, {fwd:.3f} m/s fwd at PWM {cfg['drive_pwm']}"
           f"{' [speed NOT calibrated]' if not cfg['speed_fwd_mps'] else ''}{', DRY RUN (no motion)' if args.dry else ''}"
-          f"{', SPEEDY' if args.speedy else ''}{', FOLLOW' if args.follow else ''}{', CRUISE (follow, no stop-to-sweep)' if args.cruise else ''}{', CONTINUOUS' if args.continuous else ''}")
+          f"{', SPEEDY' if args.speedy else ''}{', FOLLOW' if args.follow else ''}{', CRUISE (follow, no stop-to-sweep)' if args.cruise else ''}{', CONTINUOUS' if args.continuous else ''}"
+          f"{', SWEEPS WHILE MOVING' if cfg['sweep_while_moving'] else ''}")
     stamp = time.strftime('%Y%m%dT%H%M%S')
     out = ROOT/'Runs'/time.strftime('%Y-%m-%d')/f'{stamp}_demo{"_cruise" if args.cruise else "_cont" if args.continuous else ""}{"_dry" if args.dry else ""}'
     out.mkdir(parents=True, exist_ok=True)
@@ -1539,12 +1540,16 @@ def main(argv=None):
     r.add_argument('--continuous', action='store_true', help='approach a fixed beacon without stopping to sweep')
     r.add_argument('--start-m', type=float, default=0., help='horn-to-beacon start distance: drive straight until '
                    'close_leg_m short of it, then home acoustically')
+    r.add_argument('--sweep-moving', action='store_true', help='continuous/cruise: full sweeps while creeping '
+                   '(sweep_while_moving=1 for this run only; not saved)')
     st = sub.add_parser('set', help='show settings, or change them: set steer_trim_deg=6 arrive_frac=1.1')
     st.add_argument('pairs', nargs='*')
     args = p.parse_args(argv)
     cfg, base = load_cal(args.cal), load_base(args.config)
     if getattr(args, 'start_m', 0.):
         cfg['start_m'] = args.start_m
+    if getattr(args, 'sweep_moving', False):
+        cfg['sweep_while_moving'] = 1
     cfg.setdefault('wheelbase_m', base.get('wheelbase', .138))
     {'horn': cmd_horn, 'wheels': cmd_wheels, 'drive-test': cmd_drive_test, 'scan': cmd_scan,
      'calib-zero': cmd_calib_zero, 'calib-stop': cmd_calib_stop, 'calib-far': cmd_calib_far,
