@@ -270,38 +270,6 @@ class DemoTests(unittest.TestCase):
         self.assertTrue(all(abs(t) <= self.cfg['guess_max_turn_deg']+1e-6 for t in turns))
         self.assertIn('best guess', ' '.join(lines))
 
-    def test_continuous_far_phase_matches_run(self):
-        # rover1 4 Dec 17:01 sweeps: continuous must take the same far-phase moves as run
-        seq = [(18.2, 14.5, 1.29, False, False), (-0.7, 14.3, 1.37, False, False), (-32.2, 12.9, 1.17, False, False),
-               (-40.2, 11.0, 1.21, False, True), (55.5, 13.6, 1.67, True, False)]
-        run_moves, run_lines = self.far_replay(seq)
-        it = iter(seq)
-        moves, lines = [], []
-
-        class Esp:
-            simulated = True
-            def set(self, **k): pass
-
-        def analyze(c, cfg, stats=None):
-            b, A, con, edge, uns = c
-            return {'ok': True, 'beta': b, 'beta_scan': b+cfg['horn_zero_deg'], 'A': A, 'contrast': con,
-                    'edge': edge, 'unsure': uns, 'clip_frac': 0., 'n': 48}
-        cfg = dict(self.cfg, A_stop=67.91, A_far=24.04, d_far_m=1., range_exponent=.863)
-        orig = demo.scan, demo.analyze
-        demo.scan = lambda esp, cfg, reverse=False, **k: (next(it), {'pairs': 12, 'valid': 12, 'clipped': 0,
-                                                                      'max_pp': 900, 'timeouts': 0})
-        demo.analyze = analyze
-        try:
-            car = demo.Car(cfg, demo.load_base(), dry=True)
-            car.move = lambda d, st, reverse=False: moves.append((d, st, reverse))
-            demo.run_cruise(Esp(), car, cfg, say=lines.append, max_cycles=len(seq), finish=True)
-        finally:
-            demo.scan, demo.analyze = orig
-        self.assertEqual(len(moves), len(run_moves))
-        for m, r in zip(moves, run_moves):
-            self.assertAlmostEqual(m[0], r[0]); self.assertAlmostEqual(m[1], r[1]); self.assertEqual(m[2], r[2])
-        self.assertIn('loudness fell', ' '.join(lines))
-
     def test_fusion_takes_most_confident_and_unsure_steps_short(self):
         cfg = dict(self.cfg, A_stop=67.91, range_exponent=.863)
         state = {'psi': 0.}
@@ -336,10 +304,10 @@ class DemoTests(unittest.TestCase):
         rows = self.sim(['--corridor', '4', '--horn-sigma', '50', '--horn-floor', '.2', '--r-min', '3.0',
                          '--r-max', '3.3', '--beta-max', '10', '--aim', '10', '--rev-lobes', '.5', '--continuous'], 8)
         self.assertGreaterEqual(sum(map(self.ok, rows)), 7)
-        self.assertGreaterEqual(sum(r['time'] < 170 for r in rows), 6)   # far phase is run's: standing sweeps, short steps
-        for r in rows:      # run's scan loop only for the finish, after the hand-over
+        self.assertGreaterEqual(sum(r['time'] < 120 for r in rows), 6)
+        for r in rows:      # stop-listen steps only for the finish, after the hand-over
             k = next((i for i, l in enumerate(r['log']) if 'finishing like run' in l), len(r['log']))
-            self.assertFalse(any('[scan' in l for l in r['log'][:k]))
+            self.assertFalse(any('[scan' in l or 'drive:' in l for l in r['log'][:k]))
 
     def test_trim_fit_handles_weak_wheel_response(self):
         L, k0 = .138, 2*-.05/.55**2                     # 5 cm right over 55 cm at trim 0
@@ -364,7 +332,7 @@ class DemoTests(unittest.TestCase):
                          '--beta-max', '8', '--aim', '10', '--trimmed', '--rev-lobes', '.5', '--set', 'start_m=2.0',
                          '--continuous'], 8)
         self.assertEqual(sum(map(self.ok, rows)), 8)
-        self.assertTrue(all('straight leg' in r['log'][1] for r in rows))    # after the first sweep, as in run
+        self.assertTrue(all('straight leg' in r['log'][0] for r in rows))
 
     def test_cruise_follow_never_stops_to_sweep(self):
         rows = self.sim(['--aim', '20', '--follow', '--cruise', '--target', 'straight', '--target-speed', '0.05',
